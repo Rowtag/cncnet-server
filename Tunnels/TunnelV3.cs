@@ -20,7 +20,9 @@ namespace CnCNetServer.Tunnels;
 /// - Ping Request:  SenderId=0, ReceiverId=0, Size=50 bytes -> Reply with 12 bytes
 /// - Registration:  SenderId!=0, ReceiverId=0, Size=8 bytes -> Store mapping
 /// - Game Data:     SenderId!=0, ReceiverId!=0, Size>8 bytes -> Forward to receiver
-/// - Command:       SenderId=0, ReceiverId=MaxValue -> Execute maintenance command
+/// - Command:       SenderId=0, ReceiverId=MaxValue, Size>=41 -> Execute maintenance command.
+///                  Only reachable while packet validation is switched off: the validation knows
+///                  no command format and drops these packets. Use the web dashboard instead.
 /// </summary>
 public sealed class TunnelV3 : IDisposable
 {
@@ -40,7 +42,7 @@ public sealed class TunnelV3 : IDisposable
     private const int MinPacketSize = 8;          // Minimum valid packet: senderId + receiverId
     private const int PingPacketSize = 50;        // Expected size for ping requests
     private const int PingResponseSize = 12;      // Size of ping response
-    private const int CommandPacketMinSize = 29;  // 8 (ids) + 1 (command) + 20 (SHA1 hash)
+    private const int CommandPacketMinSize = 41;  // 8 (ids) + 1 (command) + 32 (SHA-256 hash)
 
     // Rate limiting constants
     private const int CommandRateLimitSeconds = 60;
