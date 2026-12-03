@@ -218,12 +218,13 @@ public sealed class SecurityOptions
     public int IpBlacklistDurationHours { get; set; } = 8;
 
     /// <summary>
-    /// Maximum ping requests allowed per IP per heartbeat interval.
+    /// Maximum ping requests answered per IP per minute, per tunnel.
     /// </summary>
     public int MaxPingsPerIp { get; set; } = 20;
 
     /// <summary>
-    /// Maximum total ping requests allowed globally per heartbeat interval.
+    /// Maximum ping requests answered in total per minute, per tunnel. A budget that refills
+    /// continuously, not a cap on the number of addresses seen.
     /// </summary>
     public int MaxPingsGlobal { get; set; } = 5000;
 

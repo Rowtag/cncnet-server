@@ -124,7 +124,7 @@ public sealed class StunServer : IDisposable
             return;
 
         // Check rate limits
-        if (!_securityManager.IsPingAllowed(remoteEndPoint.Address, MaxRequestsPerIp, MaxConnectionsGlobal))
+        if (!_securityManager.IsPingAllowed(PingScope.Stun, remoteEndPoint.Address, MaxRequestsPerIp, MaxConnectionsGlobal))
             return;
 
         // Verify STUN ID in request (bytes 0-1, network byte order)

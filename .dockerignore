@@ -6,3 +6,4 @@ logs/
 *.md
 appsettings.local.json
 .env
+tests/

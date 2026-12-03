@@ -439,6 +439,7 @@ public sealed class TunnelV3 : IDisposable
         // Check rate limits for pings (DDoS protection)
         if (_options.TunnelV3.DDoSProtectionEnabled &&
             !_securityManager.IsPingAllowed(
+                PingScope.TunnelV3,
                 address,
                 _options.Security.MaxPingsPerIp,
                 _options.Security.MaxPingsGlobal))
@@ -626,7 +627,6 @@ public sealed class TunnelV3 : IDisposable
     private async void OnHeartbeat(object? state)
     {
         CleanupExpiredClients();
-        _securityManager.ResetRateLimits();
         await SendHeartbeatAsync();
     }
 

@@ -22,8 +22,17 @@ public sealed class IpSecurityManager : IDisposable
     private readonly Timer _cleanupTimer;
     private readonly Timer _blacklistRefreshTimer;
 
-    // Rate limiting: tracks request counts per IP, keyed by numeric IPv4 address.
-    private readonly ConcurrentDictionary<uint, RateLimitEntry> _rateLimits = new();
+    // Live sessions per IP, keyed by numeric IPv4 address. An entry exists exactly as long as the
+    // address holds at least one session, so the table is bounded by the tunnels' client limits.
+    // Deliberately a separate table from the ping limiters below: pings arrive from unverified
+    // (forgeable) addresses in any number, and must never be able to fill or age this one.
+    private readonly Dictionary<uint, int> _connections = new();
+    private readonly Lock _connectionsLock = new();
+
+    // Ping and STUN answers, one limiter per listener kind. See PingRateLimiter for the model.
+    private readonly PingRateLimiter _tunnelV3Pings = new();
+    private readonly PingRateLimiter _tunnelV2Pings = new();
+    private readonly PingRateLimiter _stunRequests = new();
 
     // Local blacklist: IPs that exceeded limits.
     private readonly ConcurrentDictionary<uint, DateTime> _localBlacklist = new();
@@ -31,10 +40,6 @@ public sealed class IpSecurityManager : IDisposable
     // External blacklists, single addresses and CIDR networks alike, as one searchable range set.
     // Replaced wholesale on refresh; readers take the reference once and never see a partial swap.
     private volatile IpRangeSet _externalBlacklist = IpRangeSet.Empty;
-
-    // Tracks _rateLimits.Count without paying for it. ConcurrentDictionary.Count takes every one
-    // of the dictionary's internal locks, and this is read on the ping path for the global cap.
-    private int _trackedIpCount;
 
     // Statistics
     private long _totalConnections;
@@ -99,19 +104,28 @@ public sealed class IpSecurityManager : IDisposable
     }
 
     /// <summary>
-    /// Checks if a ping request from an IP is within rate limits.
+    /// Checks if a ping (or STUN) request from an IP is within rate limits, and counts it if so.
     /// </summary>
-    public bool IsPingAllowed(IPAddress address, int maxPerIp, int maxGlobal)
-        => !IpRangeSet.TryGetKey(address, out var key) || IsPingAllowed(key, maxPerIp, maxGlobal);
+    /// <param name="scope">The listener the request arrived on; each has its own limits.</param>
+    /// <param name="maxPerIp">Answers one address gets per minute.</param>
+    /// <param name="maxGlobal">
+    /// Answers given in total per minute, as a budget that refills continuously. It is not a cap
+    /// on the number of addresses seen: forged source addresses must not be able to exhaust it
+    /// for longer than the flood itself lasts.
+    /// </param>
+    public bool IsPingAllowed(PingScope scope, IPAddress address, int maxPerIp, int maxGlobal)
+        => !IpRangeSet.TryGetKey(address, out var key) || IsPingAllowed(scope, key, maxPerIp, maxGlobal);
 
-    /// <inheritdoc cref="IsPingAllowed(IPAddress, int, int)"/>
-    public bool IsPingAllowed(uint address, int maxPerIp, int maxGlobal)
+    /// <inheritdoc cref="IsPingAllowed(PingScope, IPAddress, int, int)"/>
+    public bool IsPingAllowed(PingScope scope, uint address, int maxPerIp, int maxGlobal)
+        => GetPingLimiter(scope).TryAcquire(address, maxPerIp, maxGlobal);
+
+    private PingRateLimiter GetPingLimiter(PingScope scope) => scope switch
     {
-        if (Volatile.Read(ref _trackedIpCount) >= maxGlobal)
-            return false;
-
-        return GetOrAddRateLimitEntry(address).IncrementPingCount() <= maxPerIp;
-    }
+        PingScope.TunnelV3 => _tunnelV3Pings,
+        PingScope.TunnelV2 => _tunnelV2Pings,
+        _ => _stunRequests,
+    };
 
     /// <summary>
     /// Tracks a connection for rate limiting purposes. Returns false if the IP is already at
@@ -119,10 +133,8 @@ public sealed class IpSecurityManager : IDisposable
     /// must not create a session.
     /// </summary>
     /// <remarks>
-    /// The count is rolled back when the limit is exceeded, because leaving it raised would be
-    /// self-reinforcing: a rejected client never gets a mapping, so <see cref="ReleaseConnection"/>
-    /// never runs for it and each retry pushes the count further past the limit. The IP could then
-    /// never connect again, since <see cref="CleanupExpiredEntries"/> only evicts entries at zero.
+    /// A rejected attempt leaves no trace: the count is only raised for a session that is actually
+    /// created, so every increment is matched by exactly one <see cref="ReleaseConnection(uint)"/>.
     /// </remarks>
     public bool TrackConnection(IPAddress address, int maxConnectionsPerIp)
         => !IpRangeSet.TryGetKey(address, out var key) || TrackConnection(key, maxConnectionsPerIp);
@@ -130,13 +142,15 @@ public sealed class IpSecurityManager : IDisposable
     /// <inheritdoc cref="TrackConnection(IPAddress, int)"/>
     public bool TrackConnection(uint address, int maxConnectionsPerIp)
     {
-        var entry = GetOrAddRateLimitEntry(address);
+        lock (_connectionsLock)
+        {
+            _connections.TryGetValue(address, out var count);
+            if (count >= maxConnectionsPerIp)
+                return false;
 
-        if (entry.IncrementConnectionCount() <= maxConnectionsPerIp)
+            _connections[address] = count + 1;
             return true;
-
-        entry.DecrementConnectionCount();
-        return false;
+        }
     }
 
     /// <summary>
@@ -151,31 +165,18 @@ public sealed class IpSecurityManager : IDisposable
     /// <inheritdoc cref="ReleaseConnection(IPAddress)"/>
     public void ReleaseConnection(uint address)
     {
-        if (_rateLimits.TryGetValue(address, out var entry))
-            entry.DecrementConnectionCount();
-    }
-
-    /// <summary>
-    /// Looks up an IP's rate limit entry, creating it if needed, and keeps
-    /// <see cref="_trackedIpCount"/> in step with the dictionary.
-    /// </summary>
-    /// <remarks>
-    /// Deliberately not <c>GetOrAdd</c> with a factory: that factory can run more than once under
-    /// contention, which would over-count the tracked IPs and slowly close the global ping cap.
-    /// </remarks>
-    private RateLimitEntry GetOrAddRateLimitEntry(uint address)
-    {
-        if (_rateLimits.TryGetValue(address, out var entry))
-            return entry;
-
-        var created = new RateLimitEntry();
-        if (_rateLimits.TryAdd(address, created))
+        lock (_connectionsLock)
         {
-            Interlocked.Increment(ref _trackedIpCount);
-            return created;
-        }
+            if (!_connections.TryGetValue(address, out var count))
+                return;
 
-        return _rateLimits.TryGetValue(address, out entry) ? entry : created;
+            // The entry goes with the last session. Keeping idle entries around would let a
+            // stream of short-lived sessions from forged addresses grow the table without bound.
+            if (count <= 1)
+                _connections.Remove(address);
+            else
+                _connections[address] = count - 1;
+        }
     }
 
     /// <summary>
@@ -223,24 +224,22 @@ public sealed class IpSecurityManager : IDisposable
     }
 
     /// <summary>
-    /// Resets rate limit counters (called periodically by heartbeat).
-    /// </summary>
-    public void ResetRateLimits()
-    {
-        foreach (var entry in _rateLimits.Values)
-            entry.ResetPingCount();
-    }
-
-    /// <summary>
     /// Gets current security statistics.
     /// </summary>
     public SecurityStatistics GetStatistics()
     {
         var externalBlacklist = _externalBlacklist;
 
+        // Addresses with a live session plus those answered a ping or STUN request this minute.
+        // An address can be in more than one of these, so this is an upper bound, as before.
+        int trackedIps;
+        lock (_connectionsLock)
+            trackedIps = _connections.Count;
+        trackedIps += _tunnelV3Pings.TrackedAddresses + _tunnelV2Pings.TrackedAddresses + _stunRequests.TrackedAddresses;
+
         return new SecurityStatistics
         {
-            TrackedIps = Volatile.Read(ref _trackedIpCount),
+            TrackedIps = trackedIps,
             LocalBlacklistCount = _localBlacklist.Count,
             ExternalBlacklistCount = externalBlacklist.AddressCount + externalBlacklist.NetworkCount,
             TotalConnections = Interlocked.Read(ref _totalConnections),
@@ -370,52 +369,12 @@ public sealed class IpSecurityManager : IDisposable
             if (now >= kvp.Value)
                 _localBlacklist.TryRemove(kvp.Key, out _);
         }
-
-        var cutoff = now.AddMinutes(-5);
-        foreach (var kvp in _rateLimits)
-        {
-            if (kvp.Value.LastActivity < cutoff && kvp.Value.ConnectionCount == 0 &&
-                _rateLimits.TryRemove(kvp.Key, out _))
-            {
-                Interlocked.Decrement(ref _trackedIpCount);
-            }
-        }
     }
 
     public void Dispose()
     {
         _cleanupTimer.Dispose();
         _blacklistRefreshTimer.Dispose();
-    }
-}
-
-internal sealed class RateLimitEntry
-{
-    private int _pingCount;
-    private int _connectionCount;
-
-    public DateTime LastActivity { get; private set; } = DateTime.UtcNow;
-    public int ConnectionCount => Volatile.Read(ref _connectionCount);
-
-    public int IncrementPingCount() { LastActivity = DateTime.UtcNow; return Interlocked.Increment(ref _pingCount); }
-    public void ResetPingCount() => Interlocked.Exchange(ref _pingCount, 0);
-    public int IncrementConnectionCount() { LastActivity = DateTime.UtcNow; return Interlocked.Increment(ref _connectionCount); }
-
-    /// <summary>
-    /// Releases one tracked connection, never dropping below zero. The floor matters because a
-    /// negative count would both hand the IP extra headroom and make the entry permanently
-    /// ineligible for cleanup, which only evicts entries sitting at exactly zero.
-    /// </summary>
-    public void DecrementConnectionCount()
-    {
-        int current;
-        do
-        {
-            current = Volatile.Read(ref _connectionCount);
-            if (current <= 0)
-                return;
-        }
-        while (Interlocked.CompareExchange(ref _connectionCount, current - 1, current) != current);
     }
 }
 

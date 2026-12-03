@@ -482,6 +482,7 @@ public sealed class TunnelV2 : IDisposable
     private void ProcessPing(ReadOnlySpan<byte> buffer, IPEndPoint remoteEndPoint)
     {
         if (!_securityManager.IsPingAllowed(
+            PingScope.TunnelV2,
             remoteEndPoint.Address,
             _options.Security.MaxPingsPerIp,
             _options.Security.MaxPingsGlobal))
@@ -568,7 +569,6 @@ public sealed class TunnelV2 : IDisposable
     {
         CleanupExpiredClients();
         ResetRequestCounter();
-        _securityManager.ResetRateLimits();
         await SendHeartbeatAsync();
     }
 

@@ -23,7 +23,14 @@
     <!-- Suppress trimming/AOT warnings - we're not using AOT -->
     <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings>
     <EnableTrimAnalyzer>false</EnableTrimAnalyzer>
+
+    <!-- The test project lives below this directory; keep it out of the server's own globs. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**</DefaultItemExcludes>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="CnCNetServer.Tests" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- Configuration: layered JSON + ENV + CLI -->
