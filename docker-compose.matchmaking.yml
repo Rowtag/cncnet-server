@@ -11,6 +11,21 @@ services:
     container_name: cncnet-matchmaking
     restart: unless-stopped
 
+    # Unprivileged user of the image (APP_UID of the .NET base images). The mounted ./logs must
+    # be writable for it:  chown 1654:1654 logs
+    user: "1654:1654"
+    read_only: true
+    tmpfs:
+      - /tmp
+      # .NET keeps the lock files of named mutexes below the home directory, and the log file
+      # sink uses one. Without a writable home the server runs but writes no log file.
+      - /home/app:uid=1654,gid=1654,mode=700
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+
     # Server name and both passwords come from .env - never put them here.
     env_file: .env
 
@@ -41,9 +56,17 @@ services:
       # silently stays off.
       - ${GEO_DB:-./dbip-country-lite.mmdb}:/app/dbip-country-lite.mmdb:ro
 
+    # IPv4 only, for the reasons given in docker-compose.yml.
     ports:
-      - "50002:50002/udp"
-      - "1338:1338/tcp"
+      - "0.0.0.0:50002:50002/udp"
+      - "0.0.0.0:1338:1338/tcp"
+
+    # Docker keeps container output forever unless told otherwise.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
     # The game tunnel takes precedence when both want the machine.
     mem_limit: 384m

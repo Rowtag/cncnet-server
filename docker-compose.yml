@@ -4,6 +4,23 @@ services:
     container_name: cncnet-server
     restart: unless-stopped
 
+    # Unprivileged user of the image (APP_UID of the .NET base images). The mounted ./logs must
+    # be writable and appsettings.json readable for it:
+    #   chown 1654:1654 logs && chown root:1654 appsettings.json && chmod 640 appsettings.json
+    user: "1654:1654"
+    read_only: true
+    tmpfs:
+      - /tmp
+      # .NET keeps the lock files of named mutexes below the home directory, and the log file
+      # sink uses one. Without a writable home the server runs but writes no log file.
+      - /home/app:uid=1654,gid=1654,mode=700
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+
     # Secrets are provided via the environment (e.g. a local .env file that is
     # NOT committed to git). They override the empty defaults in appsettings.json.
     # Nested config keys use double underscores: Section__Key
@@ -17,13 +34,26 @@ services:
       # Persistent log files
       - ./logs:/app/logs
 
+    # Published on IPv4 only. The tunnel protocols are IPv4; on a host with IPv6 Docker would
+    # otherwise also listen on [::] and hand those packets to the server with the address of the
+    # Docker gateway - past the blacklists, and with every IPv6 client sharing one per-IP limit.
+    #
+    # Docker publishes ports past UFW. Restrict 1337 in the DOCKER-USER chain (see README), or
+    # publish it as "127.0.0.1:1337:1337/tcp" if you only reach the dashboard through a tunnel.
     ports:
-      - "50001:50001/udp"
-      - "50000:50000/udp"
-      - "50000:50000/tcp"
-      - "8054:8054/udp"
-      - "3478:3478/udp"
-      - "1337:1337/tcp"
+      - "0.0.0.0:50001:50001/udp"
+      - "0.0.0.0:50000:50000/udp"
+      - "0.0.0.0:50000:50000/tcp"
+      - "0.0.0.0:8054:8054/udp"
+      - "0.0.0.0:3478:3478/udp"
+      - "0.0.0.0:1337:1337/tcp"
+
+    # Docker keeps container output forever unless told otherwise.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:1337/json"]

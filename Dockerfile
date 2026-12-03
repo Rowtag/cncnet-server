@@ -9,10 +9,13 @@ COPY . .
 RUN dotnet publish CnCNetServer.csproj -c Release -r linux-x64 --self-contained true -o /app/publish
 
 # Runtime stage
+# Both stages use floating 10.0 tags on purpose: the .NET runtime is compiled into the
+# single-file binary by the SDK stage, so a rebuild is what brings in runtime and OS fixes.
+# An image that is never rebuilt keeps the runtime of its build day.
 FROM mcr.microsoft.com/dotnet/runtime-deps:10.0 AS runtime
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get -y upgrade && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /app/publish .
 
@@ -21,7 +24,14 @@ COPY --from=build /app/publish .
 # glob, so the build still succeeds when the file is not present in the context.
 COPY dbip-country-lite.mmd[b] /app/
 
-RUN mkdir -p /app/logs
+# The log directory belongs to the unprivileged user that the .NET base images provide
+# (APP_UID, 1654). The image still starts as root for the sake of existing installations whose
+# mounted ./logs and appsettings.json belong to root; the compose files run it as that user.
+RUN mkdir -p /app/logs && chown "$APP_UID:$APP_UID" /app/logs
+
+# Nothing attaches a debugger or profiler to this container; without this the runtime creates
+# its diagnostics pipes in /tmp.
+ENV DOTNET_EnableDiagnostics=0
 
 EXPOSE 50001/udp
 EXPOSE 50000/udp

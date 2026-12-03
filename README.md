@@ -43,7 +43,13 @@ The recommended setup. Requires [Docker](https://docs.docker.com/engine/install/
 mkdir -p /opt/cncnet && cd /opt/cncnet
 curl -O https://raw.githubusercontent.com/Rowtag/cncnet-server/master/appsettings.json
 curl -O https://raw.githubusercontent.com/Rowtag/cncnet-server/master/docker-compose.yml
+mkdir -p logs && sudo chown 1654:1654 logs
 ```
+
+The compose file runs the server as an unprivileged user (uid 1654) on a read-only file system, so the
+`logs` directory has to belong to that user. If you keep passwords in `appsettings.json` and restrict
+the file, make it readable for the same user: `sudo chown root:1654 appsettings.json && sudo chmod 640 appsettings.json`.
+Coming from an older compose file: run the two `chown` commands once before `docker compose up -d`.
 
 **2. Edit the config** — set at minimum `Server.Name` and `Maintenance.Password`:
 
@@ -265,6 +271,7 @@ mkdir -p /opt/cncnet-matchmaking && cd /opt/cncnet-matchmaking
 curl -O https://raw.githubusercontent.com/Rowtag/cncnet-server/master/docker-compose.matchmaking.yml
 curl -o .env https://raw.githubusercontent.com/Rowtag/cncnet-server/master/.env.matchmaking.example
 nano .env && chmod 600 .env
+mkdir -p logs && sudo chown 1654:1654 logs
 docker compose -f docker-compose.matchmaking.yml up -d
 ```
 
