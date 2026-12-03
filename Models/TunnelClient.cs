@@ -47,6 +47,11 @@ public sealed class TunnelClient
     public bool HasRelayed { get; set; }
 
     /// <summary>
+    /// The address that asked for this slot over HTTP (V2 only), or null.
+    /// </summary>
+    public IPAddress? Requester { get; init; }
+
+    /// <summary>
     /// Timestamp of the last packet received from this client, in <see cref="DateTime.Ticks"/> (UTC).
     /// </summary>
     public long LastActivityTicks => Interlocked.Read(ref _lastActivityTicks);

@@ -35,6 +35,22 @@ public sealed class TunnelV2 : IDisposable
     private const int MaxClientsPerRequest = 8;   // Maximum clients per game request
     private const int MaxRequestsGlobal = 1000;   // Maximum concurrent HTTP requests
 
+    // One address may have at most this many slots bound to it over UDP: one full game, for
+    // players who share a public address. The V2 wire format has no way to tell who a slot was
+    // meant for (the host requests the slots for all players), so this and the scan limit below
+    // are what stands between one sender and every unbound slot.
+    private const int MaxBoundSlotsPerIp = MaxClientsPerRequest;
+
+    // Packets for different sender ids that do not exist, per address and heartbeat interval,
+    // before that address may no longer claim unbound slots for the rest of the interval. A
+    // player only ever sends its own id; many different unknown ids are a sweep of the 16 bit
+    // id space. Packets for slots the address already holds are not affected.
+    private const int MaxUnknownIdsPerIp = 32;
+
+    // Upper bound for the table behind MaxUnknownIdsPerIp. When it is full, further addresses
+    // are simply not tracked until the next interval: forged sources cannot grow it.
+    private const int MaxTrackedProbeSources = 4096;
+
     // Windows-specific IO control code
     private const int SioUdpConnReset = unchecked((int)0x9800000C);
 
@@ -54,6 +70,13 @@ public sealed class TunnelV2 : IDisposable
 
     // Request rate limiting per IP
     private readonly ConcurrentDictionary<string, int> _requestCounter;
+
+    // Per-address accounting, all guarded by _mappingsLock:
+    // live slots per HTTP requester, slots bound per UDP source, and unknown sender ids per UDP
+    // source in the current interval.
+    private readonly Dictionary<IPAddress, int> _slotsByRequester = new();
+    private readonly Dictionary<uint, int> _boundByAddress = new();
+    private readonly Dictionary<uint, (short LastId, int Count)> _unknownIdsByAddress = new();
 
     // Heartbeat timer
     private readonly Timer _heartbeatTimer;
@@ -277,8 +300,18 @@ public sealed class TunnelV2 : IDisposable
                 return;
             }
 
+            var remoteAddress = Normalize(request.RemoteEndPoint?.Address);
+
+            // Blacklisted addresses get nothing from the V2 tunnel either (V3 has always checked).
+            if (_options.TunnelV2.DDoSProtectionEnabled && remoteAddress != null &&
+                !_securityManager.IsConnectionAllowed(remoteAddress))
+            {
+                response.StatusCode = 403;
+                return;
+            }
+
             // Check IP-based rate limit
-            if (!CheckRequestLimit(request.RemoteEndPoint?.Address))
+            if (!CheckRequestLimit(remoteAddress))
             {
                 response.StatusCode = 429;
                 return;
@@ -289,7 +322,7 @@ public sealed class TunnelV2 : IDisposable
 
             if (path.Equals("/request", StringComparison.OrdinalIgnoreCase))
             {
-                await HandleSlotRequestAsync(request, response);
+                await HandleSlotRequestAsync(request, response, remoteAddress!);
             }
             else if (path.Equals("/status", StringComparison.OrdinalIgnoreCase))
             {
@@ -316,7 +349,10 @@ public sealed class TunnelV2 : IDisposable
     /// <summary>
     /// Handles a slot allocation request.
     /// </summary>
-    private async Task HandleSlotRequestAsync(HttpListenerRequest request, HttpListenerResponse response)
+    private async Task HandleSlotRequestAsync(
+        HttpListenerRequest request,
+        HttpListenerResponse response,
+        IPAddress requester)
     {
         // Check maintenance mode
         if (_maintenanceMode)
@@ -346,6 +382,19 @@ public sealed class TunnelV2 : IDisposable
                 return;
             }
 
+            // The request limit counts requests per interval; this counts what one address holds
+            // at a time. Without it an address collects IpLimit requests' worth of slots in every
+            // interval and, by keeping them alive, ends up with all of them.
+            _slotsByRequester.TryGetValue(requester, out var held);
+            if (_options.TunnelV2.DDoSProtectionEnabled &&
+                held + requestedClients > _options.TunnelV2.IpLimit * MaxClientsPerRequest)
+            {
+                response.StatusCode = 429;
+                return;
+            }
+
+            _slotsByRequester[requester] = held + requestedClients;
+
             // Allocate client IDs
             while (allocatedIds.Count < requestedClients)
             {
@@ -353,7 +402,7 @@ public sealed class TunnelV2 : IDisposable
 
                 if (!_mappings.ContainsKey(clientId))
                 {
-                    var client = new TunnelClient(_options.Server.ClientTimeout);
+                    var client = new TunnelClient(_options.Server.ClientTimeout) { Requester = requester };
                     _mappings[clientId] = client;
                     allocatedIds.Add(clientId);
                 }
@@ -395,6 +444,13 @@ public sealed class TunnelV2 : IDisposable
     /// <summary>
     /// Checks if a request from an IP is within rate limits.
     /// </summary>
+    /// <summary>
+    /// The HTTP listener is dual-stack, so an IPv4 client can show up as ::ffff:a.b.c.d. Bring it
+    /// back to its IPv4 form, or it would pass the blacklist and count as a different address.
+    /// </summary>
+    private static IPAddress? Normalize(IPAddress? address)
+        => address is { IsIPv4MappedToIPv6: true } ? address.MapToIPv4() : address;
+
     private bool CheckRequestLimit(IPAddress? address)
     {
         if (address == null)
@@ -458,6 +514,12 @@ public sealed class TunnelV2 : IDisposable
         if (!IsValidRemoteEndPoint(remoteEndPoint))
             return;
 
+        // Check DDoS protection - blocked IPs. The V3 tunnel has always done this; the V2 UDP
+        // path consulted neither the blacklists nor its own DDoSProtectionEnabled switch.
+        if (_options.TunnelV2.DDoSProtectionEnabled &&
+            !_securityManager.IsConnectionAllowed(remoteEndPoint.Address))
+            return;
+
         // Reject packets where sender equals receiver
         if (senderId == receiverId && senderId != 0)
             return;
@@ -512,16 +574,36 @@ public sealed class TunnelV2 : IDisposable
         short receiverId,
         IPEndPoint remoteEndPoint)
     {
+        var ddosEnabled = _options.TunnelV2.DDoSProtectionEnabled;
+        IpRangeSet.TryGetKey(remoteEndPoint.Address, out var address);
+
         lock (_mappingsLock)
         {
             // Look up sender in mappings
             if (!_mappings.TryGetValue(senderId, out var sender))
+            {
+                NoteUnknownSenderId(address, senderId);
                 return; // Unknown sender - reject
+            }
 
             // First packet from this sender - assign endpoint
-            if (sender.RemoteEndPoint == null)
+            if (!sender.HasRemote)
             {
+                if (ddosEnabled)
+                {
+                    // An address that has been trying ids that do not exist does not get to
+                    // claim a slot in this interval.
+                    if (_unknownIdsByAddress.TryGetValue(address, out var probes) &&
+                        probes.Count > MaxUnknownIdsPerIp)
+                        return;
+
+                    _boundByAddress.TryGetValue(address, out var alreadyBound);
+                    if (alreadyBound >= MaxBoundSlotsPerIp)
+                        return;
+                }
+
                 sender.SetRemote(new IPEndPoint(remoteEndPoint.Address, remoteEndPoint.Port));
+                _boundByAddress[address] = _boundByAddress.GetValueOrDefault(address) + 1;
             }
             // Endpoint mismatch - reject (V2 doesn't allow endpoint changes)
             else if (!remoteEndPoint.Equals(sender.RemoteEndPoint))
@@ -549,6 +631,49 @@ public sealed class TunnelV2 : IDisposable
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Counts a packet for a sender id that does not exist, per source address. Only a change of
+    /// id counts, so a client that keeps sending for one slot that has expired is not mistaken
+    /// for a sweep. Must be called with <see cref="_mappingsLock"/> held.
+    /// </summary>
+    private void NoteUnknownSenderId(uint address, short senderId)
+    {
+        if (_unknownIdsByAddress.TryGetValue(address, out var probes))
+        {
+            if (probes.LastId != senderId && probes.Count <= MaxUnknownIdsPerIp)
+                _unknownIdsByAddress[address] = (senderId, probes.Count + 1);
+        }
+        else if (_unknownIdsByAddress.Count < MaxTrackedProbeSources)
+        {
+            _unknownIdsByAddress[address] = (senderId, 1);
+        }
+    }
+
+    /// <summary>
+    /// Gives back what a slot held in the per-address tables. Must be called with
+    /// <see cref="_mappingsLock"/> held, once per removed slot.
+    /// </summary>
+    private void ReleaseSlotAccounting(TunnelClient client)
+    {
+        if (client.HasRemote)
+            Decrement(_boundByAddress, client.RemoteAddress);
+
+        if (client.Requester != null)
+            Decrement(_slotsByRequester, client.Requester);
+    }
+
+    private static void Decrement<TKey>(Dictionary<TKey, int> counts, TKey key)
+        where TKey : notnull
+    {
+        if (!counts.TryGetValue(key, out var count))
+            return;
+
+        if (count <= 1)
+            counts.Remove(key);
+        else
+            counts[key] = count - 1;
     }
 
     /// <summary>
@@ -591,7 +716,8 @@ public sealed class TunnelV2 : IDisposable
 
             foreach (var id in expiredIds)
             {
-                _mappings.TryRemove(id, out _);
+                if (_mappings.TryRemove(id, out var removed))
+                    ReleaseSlotAccounting(removed);
             }
         }
 
@@ -607,6 +733,11 @@ public sealed class TunnelV2 : IDisposable
     private void ResetRequestCounter()
     {
         _requestCounter.Clear();
+
+        lock (_mappingsLock)
+        {
+            _unknownIdsByAddress.Clear();
+        }
     }
 
     /// <summary>
