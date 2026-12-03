@@ -7,7 +7,7 @@
 
 services:
   cncnet-matchmaking:
-    image: ghcr.io/rowtag/cncnet-server:4.2.0
+    image: ghcr.io/rowtag/cncnet-server:4.2.1
     container_name: cncnet-matchmaking
     restart: unless-stopped
 

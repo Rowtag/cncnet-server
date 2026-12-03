@@ -11,6 +11,13 @@ namespace CnCNetServer;
 
 public static class Program
 {
+    /// <summary>
+    /// The version this binary was built as (csproj &lt;Version&gt;), e.g. "4.2.1". Printed at start so
+    /// that the log shows which build is running - the image tag alone does not prove it.
+    /// </summary>
+    internal static readonly string Version =
+        typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "unknown";
+
     public static async Task<int> Main(string[] args)
     {
         // Handle --help before anything else
@@ -47,7 +54,7 @@ public static class Program
         try
         {
             PrintBanner();
-            Log.Information("CnCNet Tunnel Server v4.1 starting...");
+            Log.Information("CnCNet Tunnel Server v{Version} starting...", Version);
             Log.Information("Server name: {Name}", options.Server.Name);
 
             // Warn if passwords were passed as CLI args (visible in process list)
@@ -122,7 +129,7 @@ public static class Program
     private static void PrintBanner()
     {
         Console.WriteLine();
-        Console.WriteLine("  CnCNet Tunnel Server v4.1");
+        Console.WriteLine($"  CnCNet Tunnel Server v{Version}");
         Console.WriteLine("  https://cncnet.org");
         Console.WriteLine();
     }
