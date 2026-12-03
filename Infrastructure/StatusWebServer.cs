@@ -58,6 +58,16 @@ public sealed class StatusWebServer : IDisposable
 
     private sealed record SessionData(DateTime Expiry, string CsrfToken);
 
+    // Expired sessions and lockouts are swept at most this often, from the login handler.
+    private static readonly TimeSpan AuthSweepInterval = TimeSpan.FromMinutes(1);
+    private long _lastAuthSweepTicks;
+
+    // A failed-login counter that has not led to a lockout is forgotten after this long.
+    private static readonly TimeSpan LoginAttemptMemory = TimeSpan.FromHours(1);
+
+    internal int SessionCount => _sessions.Count;
+    internal int LoginAttemptCount => _loginAttempts.Count;
+
     public StatusWebServer(
         ServiceOptions options,
         IpSecurityManager securityManager,
@@ -260,6 +270,8 @@ public sealed class StatusWebServer : IDisposable
             return;
         }
 
+        SweepAuthState(DateTime.UtcNow);
+
         // Check brute-force lockout
         if (_loginAttempts.TryGetValue(clientIp, out var attempt) && DateTime.UtcNow < attempt.LockoutUntil)
         {
@@ -297,10 +309,12 @@ public sealed class StatusWebServer : IDisposable
         }
         else
         {
+            // Until a lockout is set, LockoutUntil carries the time of the last failure with the
+            // lockout already "over" (a time in the past), so the sweep can age the entry out.
             var currentAttempts = _loginAttempts.AddOrUpdate(
                 clientIp,
-                _ => (1, DateTime.MinValue),
-                (_, existing) => (existing.Attempts + 1, existing.LockoutUntil));
+                _ => (1, DateTime.UtcNow.AddTicks(-1)),
+                (_, existing) => (existing.Attempts + 1, DateTime.UtcNow.AddTicks(-1)));
 
             if (currentAttempts.Attempts >= MaxLoginAttempts)
             {
@@ -314,6 +328,34 @@ public sealed class StatusWebServer : IDisposable
                 _logger.Warning("[WEB] Failed login from {IP} ({Attempts}/{Max})", IpAnonymizer.Anonymize(clientIp), currentAttempts.Attempts, MaxLoginAttempts);
                 await SendLoginPageAsync(response, $"Invalid password. {remaining} attempt(s) remaining.");
             }
+        }
+    }
+
+    /// <summary>
+    /// Drops expired sessions and stale failed-login entries. Without it both tables only ever
+    /// grew: a session was removed only if its cookie came back after expiry, and monitoring that
+    /// logs in once a minute and throws the cookie away left one entry behind every time.
+    /// </summary>
+    internal void SweepAuthState(DateTime utcNow, bool force = false)
+    {
+        var last = Interlocked.Read(ref _lastAuthSweepTicks);
+        if (!force && utcNow.Ticks - last < AuthSweepInterval.Ticks)
+            return;
+
+        if (Interlocked.CompareExchange(ref _lastAuthSweepTicks, utcNow.Ticks, last) != last)
+            return;
+
+        foreach (var (id, session) in _sessions)
+        {
+            if (utcNow >= session.Expiry)
+                _sessions.TryRemove(id, out _);
+        }
+
+        foreach (var (ip, attempt) in _loginAttempts)
+        {
+            // LockoutUntil is either the end of a lockout or the time of the last failure.
+            if (utcNow - attempt.LockoutUntil >= LoginAttemptMemory)
+                _loginAttempts.TryRemove(ip, out _);
         }
     }
 
