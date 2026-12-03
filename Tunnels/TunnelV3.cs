@@ -45,6 +45,16 @@ public sealed class TunnelV3 : IDisposable
     // Rate limiting constants
     private const int CommandRateLimitSeconds = 60;
 
+    // How often timed-out sessions are removed. Independent of the master server announce
+    // interval, so a session is gone at most this long after its timeout.
+    private const int CleanupIntervalSeconds = 5;
+
+    // When the server is full, a session that has never taken part in a relay may be replaced by a
+    // new registration once it has been silent for this long. Long enough that a client which is
+    // still talking to the server is never the one replaced; short enough that one-shot
+    // registrations (which is all a forged address can produce cheaply) do not hold the slots.
+    internal const int UnrelayedEvictionMinIdleSeconds = 5;
+
     // Windows-specific IO control code to suppress ICMP port unreachable errors
     private const int SioUdpConnReset = unchecked((int)0x9800000C);
 
@@ -57,6 +67,7 @@ public sealed class TunnelV3 : IDisposable
     private readonly Socket _socket;
     private readonly ConcurrentDictionary<uint, TunnelClient> _mappings;
     private readonly Timer _heartbeatTimer;
+    private readonly Timer _cleanupTimer;
     private readonly byte[]? _maintenancePasswordHash;
 
     // Thread synchronization
@@ -74,6 +85,13 @@ public sealed class TunnelV3 : IDisposable
     // Mirrors _mappings.Count, maintained under _mappingsLock. ConcurrentDictionary.Count acquires
     // every internal lock, and the capacity check reads it for each packet from an unknown sender.
     private int _mappingCount;
+
+    // Earliest time (UTC ticks) at which a full server needs to look for a replaceable session
+    // again. Keeps a flood of registrations from walking the whole table for every packet.
+    // Guarded by _mappingsLock.
+    private long _nextEvictionScanTicks;
+    private long _sessionsEvicted;
+    private long _sessionsEvictedReported;
 
     // Statistics
     private volatile bool _maintenanceMode;
@@ -269,6 +287,11 @@ public sealed class TunnelV3 : IDisposable
         // Setup heartbeat timer for master server announcements and cleanup
         var heartbeatInterval = TimeSpan.FromSeconds(_options.MasterServer.AnnounceIntervalSeconds);
         _heartbeatTimer = new Timer(OnHeartbeat, null, heartbeatInterval, heartbeatInterval);
+
+        // Session expiry has its own, shorter timer: tied to the announce interval a 30 s timeout
+        // really meant 30-90 s, during which dead sessions kept their slots.
+        var cleanupInterval = TimeSpan.FromSeconds(CleanupIntervalSeconds);
+        _cleanupTimer = new Timer(_ => CleanupExpiredClients(), null, cleanupInterval, cleanupInterval);
 
         _lastCommandTicks = DateTime.UtcNow.Ticks;
     }
@@ -529,12 +552,30 @@ public sealed class TunnelV3 : IDisposable
                 // ConcurrentDictionary.Count takes all of its internal locks, and this runs for
                 // every packet that arrives from an unknown sender - i.e. for every packet of a
                 // flood of forged sender IDs.
-                if (_mappingCount >= _maxClients || _maintenanceMode)
+                if (_maintenanceMode)
+                    return;
+
+                var full = _mappingCount >= _maxClients;
+
+                // Cheap rejection first: a full server with nothing replaceable right now.
+                if (full && DateTime.UtcNow.Ticks < _nextEvictionScanTicks)
                     return;
 
                 // Check IP limit (DDoS protection)
                 if (ddosEnabled && !_securityManager.TrackConnection(address, IpLimit))
                     return;
+
+                // Full: make room by dropping the stalest session that never relayed anything,
+                // rather than turning the new client away. Registration is a single datagram from
+                // an unverified address, so without this a few hundred forged registrations per
+                // timeout keep every real player out.
+                if (full && !TryEvictStaleUnrelayedSession())
+                {
+                    if (ddosEnabled)
+                        _securityManager.ReleaseConnection(address);
+
+                    return;
+                }
 
                 sender = new TunnelClient(_clientTimeout);
                 sender.SetRemote(address, port, socketAddress);
@@ -547,7 +588,11 @@ public sealed class TunnelV3 : IDisposable
             if (receiverId != 0 && _mappings.TryGetValue(receiverId, out var receiver))
             {
                 if (receiver.HasRemote && !receiver.Matches(address, port))
+                {
                     forwardTo = receiver.RemoteSocketAddress;
+                    sender.HasRelayed = true;
+                    receiver.HasRelayed = true;
+                }
             }
         }
 
@@ -570,6 +615,90 @@ public sealed class TunnelV3 : IDisposable
             {
                 // Ignore send failures
                 break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Removes the session that has been silent the longest among those that never took part in a
+    /// relay, if it has been silent for at least <see cref="UnrelayedEvictionMinIdleSeconds"/>.
+    /// Sessions that have relayed are never touched here; they end by timeout only.
+    /// Must be called with <see cref="_mappingsLock"/> held.
+    /// </summary>
+    private bool TryEvictStaleUnrelayedSession()
+    {
+        var now = DateTime.UtcNow.Ticks;
+        var minIdleTicks = TimeSpan.FromSeconds(UnrelayedEvictionMinIdleSeconds).Ticks;
+
+        uint victimId = 0;
+        TunnelClient? victim = null;
+        var oldestActivity = long.MaxValue;
+
+        foreach (var (id, client) in _mappings)
+        {
+            if (client.HasRelayed)
+                continue;
+
+            var lastActivity = client.LastActivityTicks;
+            if (lastActivity < oldestActivity)
+            {
+                oldestActivity = lastActivity;
+                victim = client;
+                victimId = id;
+            }
+        }
+
+        if (victim == null || now - oldestActivity < minIdleTicks)
+        {
+            // Nothing can become replaceable before the stalest candidate has been silent long
+            // enough - or, with no candidate at all, before a session created now has been.
+            _nextEvictionScanTicks = (victim == null ? now : oldestActivity) + minIdleTicks;
+            return false;
+        }
+
+        if (!_mappings.TryRemove(victimId, out _))
+            return false;
+
+        _mappingCount--;
+        _sessionsEvicted++;
+
+        if (_options.TunnelV3.DDoSProtectionEnabled && victim.HasRemote)
+            _securityManager.ReleaseConnection(victim.RemoteAddress);
+
+        return true;
+    }
+
+    /// <summary>
+    /// Logs, at most once per heartbeat, that a full server has been replacing idle sessions. That
+    /// is either genuine overload or a registration flood, and an operator should see it.
+    /// </summary>
+    private void ReportEvictions()
+    {
+        long replaced;
+        lock (_mappingsLock)
+        {
+            replaced = _sessionsEvicted - _sessionsEvictedReported;
+            _sessionsEvictedReported = _sessionsEvicted;
+        }
+
+        if (replaced > 0)
+        {
+            _logger.Warning(
+                "V3 server full: replaced {Count} idle sessions that never relayed a packet since the last heartbeat",
+                replaced);
+        }
+    }
+
+    /// <summary>
+    /// Sessions replaced while the server was full, since startup.
+    /// </summary>
+    public long SessionsEvicted
+    {
+        get
+        {
+            lock (_mappingsLock)
+            {
+                return _sessionsEvicted;
             }
         }
     }
@@ -622,11 +751,11 @@ public sealed class TunnelV3 : IDisposable
     }
 
     /// <summary>
-    /// Heartbeat timer callback - cleans up expired clients and sends master server announcement.
+    /// Heartbeat timer callback - sends the master server announcement.
     /// </summary>
     private async void OnHeartbeat(object? state)
     {
-        CleanupExpiredClients();
+        ReportEvictions();
         await SendHeartbeatAsync();
     }
 
@@ -741,6 +870,7 @@ public sealed class TunnelV3 : IDisposable
     {
         _cts.Cancel();
         _heartbeatTimer.Dispose();
+        _cleanupTimer.Dispose();
         _socket.Dispose();
         _cts.Dispose();
     }

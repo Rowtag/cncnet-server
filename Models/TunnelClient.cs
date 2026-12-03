@@ -39,6 +39,19 @@ public sealed class TunnelClient
     public SocketAddress? RemoteSocketAddress { get; private set; }
 
     /// <summary>
+    /// Whether a packet has been forwarded from or to this client. A session that has never taken
+    /// part in a relay is the first to go when the server is full: registering costs one datagram
+    /// from an unverified address, so such a session proves nothing about a player being there.
+    /// Only read and written under the parent tunnel's lock.
+    /// </summary>
+    public bool HasRelayed { get; set; }
+
+    /// <summary>
+    /// Timestamp of the last packet received from this client, in <see cref="DateTime.Ticks"/> (UTC).
+    /// </summary>
+    public long LastActivityTicks => Interlocked.Read(ref _lastActivityTicks);
+
+    /// <summary>
     /// Whether a remote endpoint has been recorded for this client.
     /// </summary>
     public bool HasRemote => RemoteSocketAddress != null;
