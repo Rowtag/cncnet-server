@@ -35,6 +35,19 @@ internal sealed class IpRangeSet
     /// <summary>Number of ranges actually stored, after overlapping entries were merged.</summary>
     public int RangeCount => _starts.Length;
 
+    /// <summary>How many IPv4 addresses the set covers in total.</summary>
+    public ulong CoveredAddresses
+    {
+        get
+        {
+            ulong total = 0;
+            for (var i = 0; i < _starts.Length; i++)
+                total += (ulong)(_ends[i] - _starts[i]) + 1;
+
+            return total;
+        }
+    }
+
     /// <summary>
     /// Builds a set from raw inclusive ranges, sorting and merging them so lookups can binary
     /// search. Overlapping and adjacent ranges are combined, which matters because the blacklist

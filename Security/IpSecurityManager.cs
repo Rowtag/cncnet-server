@@ -49,6 +49,15 @@ public sealed class IpSecurityManager : IDisposable
     private const int CleanupIntervalSeconds = 60;
     private const int BlacklistRefreshIntervalHours = 1;
 
+    // Widest network accepted from an external blacklist. The widest entry in the lists shipped
+    // by default is 224.0.0.0/3 (multicast and reserved space, firehol level 1); anything wider
+    // is a broken or hostile list - 0.0.0.0/0 would block every player.
+    internal const int MinBlacklistPrefixLength = 3;
+
+    // A refreshed blacklist covering more than this many addresses is not applied. The default
+    // lists cover roughly a seventh of the IPv4 space, nearly all of it unroutable.
+    internal const ulong MaxBlacklistCoverage = 1UL << 31;
+
     public IpSecurityManager(SecurityOptions options, ILogger logger)
     {
         _options = options;
@@ -273,10 +282,24 @@ public sealed class IpSecurityManager : IDisposable
             try
             {
                 var content = await httpClient.GetStringAsync(url);
-                var (ips, networks) = ParseBlacklist(content, ranges);
+                var (ips, networks, rejected) = ParseBlacklist(content, ranges);
                 totalIps += ips;
                 totalNetworks += networks;
-                successfulSources++;
+
+                if (rejected > 0)
+                {
+                    _logger.Warning(
+                        "Blacklist {Url}: ignored {Count} network(s) wider than /{Prefix}",
+                        url, rejected, MinBlacklistPrefixLength);
+                }
+
+                // A source only counts when it yielded entries. An error page or an empty
+                // answer with status 200 must not pass for a list, or the server would swap its
+                // blacklist for nothing.
+                if (ips + networks > 0)
+                    successfulSources++;
+                else
+                    _logger.Warning("Blacklist {Url} answered without a single usable entry", url);
             }
             catch (Exception ex)
             {
@@ -287,11 +310,21 @@ public sealed class IpSecurityManager : IDisposable
         // Every source failed – keep what we already have rather than dropping protection.
         if (successfulSources == 0)
         {
-            _logger.Warning("No external blacklist source could be reached; keeping the previous list");
+            _logger.Warning("No external blacklist source delivered entries; keeping the previous list");
             return;
         }
 
         var newBlacklist = IpRangeSet.Build(ranges, totalIps, totalNetworks);
+
+        // The lists come from third parties over the network. One that suddenly covers half the
+        // internet would lock the players out, so it is not applied.
+        if (newBlacklist.CoveredAddresses > MaxBlacklistCoverage)
+        {
+            _logger.Error(
+                "External blacklists would block {Covered} addresses, more than half of IPv4; keeping the previous list",
+                newBlacklist.CoveredAddresses);
+            return;
+        }
 
         // Atomic swap – readers instantly see the new complete list.
         _externalBlacklist = newBlacklist;
@@ -301,10 +334,11 @@ public sealed class IpSecurityManager : IDisposable
             totalIps, totalNetworks, successfulSources, _options.ExternalBlacklistUrls.Length, newBlacklist.RangeCount);
     }
 
-    private static (int ips, int networks) ParseBlacklist(string content, List<(uint Start, uint End)> ranges)
+    private static (int ips, int networks, int rejected) ParseBlacklist(string content, List<(uint Start, uint End)> ranges)
     {
         var ips = 0;
         var networks = 0;
+        var rejected = 0;
 
         foreach (var line in content.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
@@ -314,10 +348,14 @@ public sealed class IpSecurityManager : IDisposable
 
             if (trimmed.Contains('/'))
             {
-                if (TryParseCidr(trimmed, out var start, out var end))
+                if (TryParseCidr(trimmed, out var start, out var end, out var tooWide))
                 {
                     ranges.Add((start, end));
                     networks++;
+                }
+                else if (tooWide)
+                {
+                    rejected++;
                 }
             }
             else if (IPAddress.TryParse(trimmed, out var address) && IpRangeSet.TryGetKey(address, out var key))
@@ -328,16 +366,17 @@ public sealed class IpSecurityManager : IDisposable
             }
         }
 
-        return (ips, networks);
+        return (ips, networks, rejected);
     }
 
     /// <summary>
     /// Parses a CIDR block into the inclusive numeric range it covers.
     /// </summary>
-    private static bool TryParseCidr(string cidr, out uint start, out uint end)
+    private static bool TryParseCidr(string cidr, out uint start, out uint end, out bool tooWide)
     {
         start = 0;
         end = 0;
+        tooWide = false;
 
         var separator = cidr.IndexOf('/');
         if (separator < 0)
@@ -354,7 +393,13 @@ public sealed class IpSecurityManager : IDisposable
         if (!int.TryParse(prefixPart, out var prefixLength) || prefixLength < 0 || prefixLength > 32)
             return false;
 
-        var mask = prefixLength == 0 ? 0u : uint.MaxValue << (32 - prefixLength);
+        if (prefixLength < MinBlacklistPrefixLength)
+        {
+            tooWide = true;
+            return false;
+        }
+
+        var mask = uint.MaxValue << (32 - prefixLength);
         start = network & mask;
         end = start | ~mask;
         return true;
