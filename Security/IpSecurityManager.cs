@@ -342,8 +342,11 @@ public sealed class IpSecurityManager : IDisposable
 
         foreach (var line in content.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
-            var trimmed = line.Trim();
-            if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith('#') || trimmed.StartsWith(';'))
+            // Lists annotate their entries ("1.10.16.0/20 ; SBL256894", "198.51.100.7 # scanner"):
+            // only the part before the comment is the entry.
+            var comment = line.IndexOfAny(['#', ';']);
+            var trimmed = (comment >= 0 ? line[..comment] : line).Trim();
+            if (trimmed.Length == 0)
                 continue;
 
             if (trimmed.Contains('/'))

@@ -399,7 +399,6 @@ All settings are read from `appsettings.json` in the working directory.
     "MaxPingsGlobal": 5000,
     "ExternalBlacklistUrls": [
       "https://www.spamhaus.org/drop/drop.txt",
-      "https://www.spamhaus.org/drop/edrop.txt",
       "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset",
       "https://www.binarydefense.com/banlist.txt"
     ]

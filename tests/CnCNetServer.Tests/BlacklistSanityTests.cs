@@ -66,6 +66,19 @@ public class BlacklistSanityTests : IDisposable
     }
 
     [Fact]
+    public async Task Entries_followed_by_a_comment_are_loaded()
+    {
+        // The format of the Spamhaus DROP list, plus the "#" variant other lists use.
+        using var manager = await ManagerWith(
+            "; Spamhaus DROP List\n; Last-Modified: today\n198.51.100.0/24 ; SBL256894\n203.0.113.7 # scanner\n192.0.2.0/24\t; SBL1\n");
+
+        Assert.False(Allowed(manager, "198.51.100.9"), "network with a trailing comment is blocked");
+        Assert.False(Allowed(manager, "203.0.113.7"), "address with a trailing comment is blocked");
+        Assert.False(Allowed(manager, "192.0.2.200"), "tab before the comment");
+        Assert.True(Allowed(manager, "8.8.8.8"), "an ordinary address stays allowed");
+    }
+
+    [Fact]
     public async Task The_widest_network_of_the_default_lists_is_still_accepted()
     {
         using var manager = await ManagerWith("224.0.0.0/3\n10.0.0.0/8\n");

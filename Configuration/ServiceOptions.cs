@@ -234,10 +234,9 @@ public sealed class SecurityOptions
     /// </summary>
     public string[] ExternalBlacklistUrls { get; set; } =
     [
-        // Spamhaus DROP (Don't Route Or Peer) - known hijacked/spam networks
+        // Spamhaus DROP (Don't Route Or Peer) - known hijacked/spam networks.
+        // The former EDROP list has been merged into it.
         "https://www.spamhaus.org/drop/drop.txt",
-        // Spamhaus EDROP - extended DROP list
-        "https://www.spamhaus.org/drop/edrop.txt",
         // Firehol Level 1 - high confidence bad IPs
         "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset",
         // Binary Defense - active attackers
