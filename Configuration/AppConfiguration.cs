@@ -7,7 +7,8 @@ namespace CnCNetServer.Configuration;
 ///
 /// Priority (highest wins):
 ///   1. CLI arguments       -- quick overrides, passwords show a warning
-///   2. Environment vars    -- recommended for production/Docker (prefix: CNCNET_)
+///   2. Environment vars    -- recommended for production/Docker (prefix: CNCNET_);
+///                             a variable that is set but empty is ignored
 ///   3. appsettings.local.json -- local overrides
 ///   4. appsettings.json    -- base config
 /// </summary>
@@ -28,11 +29,38 @@ public static class AppConfiguration
             .SetBasePath(AppContext.BaseDirectory)
             .AddJsonFile("appsettings.json", optional: false, reloadOnChange: false)
             .AddJsonFile("appsettings.local.json", optional: true, reloadOnChange: false)
-            .AddEnvironmentVariables(prefix: "CNCNET_")
+            .AddInMemoryCollection(EnvironmentOverrides(Environment.GetEnvironmentVariables()))
             .AddInMemoryCollection(cliOverrides)
             .Build();
 
         return (config, hasPasswordInCli);
+    }
+
+    /// <summary>
+    /// Reads the CNCNET_ environment variables into config keys (CNCNET_SERVER__NAME -> Server:Name).
+    /// A variable that is set but empty is skipped. The compose file passes
+    /// CNCNET_MAINTENANCE__PASSWORD=${CNCNET_MAINTENANCE__PASSWORD:-}; without a .env file that is an
+    /// empty value, and it must not replace the password from appsettings.json - the dashboard would
+    /// run without a login.
+    /// </summary>
+    public static Dictionary<string, string?> EnvironmentOverrides(System.Collections.IDictionary environment)
+    {
+        const string prefix = "CNCNET_";
+        var result = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (System.Collections.DictionaryEntry entry in environment)
+        {
+            if (entry.Key is not string name || !name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var value = entry.Value as string;
+            if (string.IsNullOrEmpty(value))
+                continue;
+
+            result[name[prefix.Length..].Replace("__", ":")] = value;
+        }
+
+        return result;
     }
 
     /// <summary>
