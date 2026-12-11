@@ -46,7 +46,9 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: |
+            10.0.x
+            11.0.x
 
       - name: Restore dependencies
         run: dotnet restore CnCNetServer.csproj
@@ -59,8 +61,12 @@ jobs:
 
       # V2 and V3 are switched at runtime through appsettings.json, so a single
       # Release build covers both. There is no compile-time variant.
+      # .NET 10 keeps the plain archive name, .NET 11 gets the suffix -net11.
       - name: Publish
-        run: dotnet publish CnCNetServer.csproj -c Release -r ${{ matrix.rid }} -o publish/
+        shell: bash
+        run: |
+          dotnet publish CnCNetServer.csproj -c Release -f net10.0 -r ${{ matrix.rid }} -o publish/net10
+          dotnet publish CnCNetServer.csproj -c Release -f net11.0 -r ${{ matrix.rid }} -o publish/net11
 
       - name: Get version from tag
         id: version
@@ -70,14 +76,15 @@ jobs:
       - name: Create archive (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
-          cd publish
-          zip -r ../cncnet-server-${{ steps.version.outputs.VERSION }}-${{ matrix.name }}.zip .
+          (cd publish/net10 && zip -r ../../cncnet-server-${{ steps.version.outputs.VERSION }}-${{ matrix.name }}.zip .)
+          (cd publish/net11 && zip -r ../../cncnet-server-${{ steps.version.outputs.VERSION }}-${{ matrix.name }}-net11.zip .)
 
       - name: Create archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path publish/* -DestinationPath cncnet-server-${{ steps.version.outputs.VERSION }}-${{ matrix.name }}.zip
+          Compress-Archive -Path publish/net10/* -DestinationPath cncnet-server-${{ steps.version.outputs.VERSION }}-${{ matrix.name }}.zip
+          Compress-Archive -Path publish/net11/* -DestinationPath cncnet-server-${{ steps.version.outputs.VERSION }}-${{ matrix.name }}-net11.zip
 
       - name: Generate SHA256 checksum (Linux/macOS)
         if: runner.os != 'Windows'

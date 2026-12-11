@@ -107,6 +107,23 @@ ufw allow 1337/tcp
 > unit. Always verify from a host that is **not** on the allow list, otherwise you are testing
 > nothing.
 
+### .NET 10 and .NET 11
+
+Every release is built for both .NET versions. They have the same features and the same configuration.
+
+| .NET | Image tag                              | Release archive                |
+|------|----------------------------------------|--------------------------------|
+| 10   | `latest`, `<version>`                  | `cncnet-server-*-<os>.zip`       |
+| 11   | `latest-net11`, `<version>-net11`      | `cncnet-server-*-<os>-net11.zip` |
+
+To switch, change the tag in `image:` and run `docker compose up -d`. Switching back works the same way.
+
+To build an image yourself (the .NET 11 SDK builds both versions):
+
+```bash
+docker build --build-arg DOTNET_VERSION=11.0 -t cncnet-server:net11 .
+```
+
 ---
 
 ## Linux (systemd)

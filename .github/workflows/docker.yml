@@ -13,6 +13,16 @@ permissions:
 
 jobs:
   docker:
+    # .NET 10 keeps the plain tags (:latest, :4.2.1); .NET 11 gets the same tags ending in -net11.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dotnet: '10.0'
+            suffix: ''
+          - dotnet: '11.0'
+            suffix: '-net11'
+
     runs-on: ubuntu-latest
 
     steps:
@@ -33,6 +43,8 @@ jobs:
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: |
+            suffix=${{ matrix.suffix }},onlatest=true
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -47,8 +59,9 @@ jobs:
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
+          build-args: DOTNET_VERSION=${{ matrix.dotnet }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=net${{ matrix.dotnet }}
+          cache-to: type=gha,mode=max,scope=net${{ matrix.dotnet }}
