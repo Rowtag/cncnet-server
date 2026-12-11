@@ -1,18 +1,23 @@
-# Build stage
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+# .NET version the server runs on: 10.0 (default) or 11.0
+#   docker build --build-arg DOTNET_VERSION=11.0 .
+ARG DOTNET_VERSION=10.0
+
+# Build stage. Always the newest SDK: it builds both targets, an older one cannot build net11.0.
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
+ARG DOTNET_VERSION
 WORKDIR /src
 
 COPY CnCNetServer.csproj .
 RUN dotnet restore CnCNetServer.csproj
 
 COPY . .
-RUN dotnet publish CnCNetServer.csproj -c Release -r linux-x64 --self-contained true -o /app/publish
+RUN dotnet publish CnCNetServer.csproj -c Release -f net${DOTNET_VERSION} -r linux-x64 --self-contained true -o /app/publish
 
 # Runtime stage
-# Both stages use floating 10.0 tags on purpose: the .NET runtime is compiled into the
+# Both stages use floating tags on purpose: the .NET runtime is compiled into the
 # single-file binary by the SDK stage, so a rebuild is what brings in runtime and OS fixes.
 # An image that is never rebuilt keeps the runtime of its build day.
-FROM mcr.microsoft.com/dotnet/runtime-deps:10.0 AS runtime
+FROM mcr.microsoft.com/dotnet/runtime-deps:${DOTNET_VERSION} AS runtime
 WORKDIR /app
 
 RUN apt-get update && apt-get -y upgrade && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
