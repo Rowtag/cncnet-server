@@ -28,8 +28,7 @@ public static class Program
         var (config, hasPasswordInCli) = AppConfiguration.Build(args);
 
         // Bind to strongly-typed options
-        var options = new ServiceOptions();
-        config.Bind(options);
+        var options = AppConfiguration.BindOptions(config);
 
         // Validate and sanitize options
         options.Server.Name = string.IsNullOrWhiteSpace(options.Server.Name)

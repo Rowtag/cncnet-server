@@ -37,6 +37,31 @@ public static class AppConfiguration
     }
 
     /// <summary>
+    /// Binds the configuration to the options. The binder appends to an array that already has
+    /// default values, so the blacklist URLs are taken from the configuration as they are: with the
+    /// key present they replace the defaults (an empty list turns the external blacklists off),
+    /// without it the defaults stay.
+    /// </summary>
+    public static ServiceOptions BindOptions(IConfiguration config)
+    {
+        var options = new ServiceOptions();
+        config.Bind(options);
+
+        var urls = config.GetSection("Security").GetChildren().FirstOrDefault(section =>
+            section.Key.Equals(nameof(SecurityOptions.ExternalBlacklistUrls), StringComparison.OrdinalIgnoreCase));
+        if (urls != null)
+        {
+            options.Security.ExternalBlacklistUrls = urls.GetChildren()
+                .Select(url => url.Value)
+                .OfType<string>()
+                .Where(url => url.Length > 0)
+                .ToArray();
+        }
+
+        return options;
+    }
+
+    /// <summary>
     /// Reads the CNCNET_ environment variables into config keys (CNCNET_SERVER__NAME -> Server:Name).
     /// A variable that is set but empty is skipped. The compose file passes
     /// CNCNET_MAINTENANCE__PASSWORD=${CNCNET_MAINTENANCE__PASSWORD:-}; without a .env file that is an

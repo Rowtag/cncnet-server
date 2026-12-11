@@ -434,6 +434,7 @@ All settings are read from `appsettings.json` in the working directory.
 | `MasterServer.Password` | Password to register on the public master server |
 | `Maintenance.Password` | Password to access the web dashboard |
 | `Security.IpBlacklistDurationHours` | How long an auto-banned IP stays blocked |
+| `Security.ExternalBlacklistUrls` | IP blacklists to load, refreshed hourly. Replaces the built-in list; `[]` turns them off |
 
 ### A note on packet duplication
 
