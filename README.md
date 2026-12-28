@@ -398,6 +398,7 @@ All settings are read from `appsettings.json` in the working directory.
     "IpBlacklistDurationHours": 24,
     "MaxPingsPerIp": 20,
     "MaxPingsGlobal": 5000,
+    "AllowPrivateAddresses": false,
     "ExternalBlacklistUrls": [
       "https://www.spamhaus.org/drop/drop.txt",
       "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset",
@@ -435,6 +436,7 @@ All settings are read from `appsettings.json` in the working directory.
 | `TunnelV2.IpLimit` | Max connections per IP on V2 (1–40) |
 | `MasterServer.Password` | Password to register on the public master server |
 | `Maintenance.Password` | Password to log in to the web dashboard. Without it the dashboard is read-only |
+| `Security.AllowPrivateAddresses` | Accept packets from private and link-local source addresses (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16). Off by default — a server on a public address never sees a genuine one. Turn it on if the server serves a LAN, or if its container runtime shows every client under a private gateway address (rootless Docker or Podman); the log warns when such packets are dropped |
 | `WebMonitor.TrustedProxies` | Reverse proxies in front of the dashboard, as addresses or CIDR ranges — see [Dashboard over HTTPS](#dashboard-over-https-optional). Empty unless you run one |
 | `Security.IpBlacklistDurationHours` | How long an auto-banned IP stays blocked |
 
