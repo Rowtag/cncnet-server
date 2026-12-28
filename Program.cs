@@ -12,7 +12,7 @@ namespace CnCNetServer;
 public static class Program
 {
     /// <summary>
-    /// The version this binary was built as (csproj &lt;Version&gt;), e.g. "4.2.1". Printed at start so
+    /// The version this binary was built as (csproj &lt;Version&gt;), e.g. "4.2.2". Printed at start so
     /// that the log shows which build is running - the image tag alone does not prove it.
     /// </summary>
     internal static readonly string Version =
