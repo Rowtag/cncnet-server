@@ -55,6 +55,9 @@ public sealed class StatusWebServer : IDisposable
     // then sends nothing would otherwise keep the handler waiting for as long as it likes.
     private static readonly TimeSpan LoginBodyTimeout = TimeSpan.FromSeconds(5);
 
+    // What ResolveClient reports for a request whose connection is already gone.
+    private const string UnknownClient = "unknown";
+
     private const string ControlsDisabledMessage =
         "Dashboard controls are disabled until Maintenance.Password is set.";
 
@@ -185,7 +188,7 @@ public sealed class StatusWebServer : IDisposable
         {
             peer = request.RemoteEndPoint?.Address;
         }
-        catch (NullReferenceException)
+        catch (Exception ex) when (ex is NullReferenceException or ObjectDisposedException)
         {
             // The listener has already answered and closed this request itself (a POST without
             // a length, for one): there is no connection left to ask for its address.
@@ -193,7 +196,7 @@ public sealed class StatusWebServer : IDisposable
         }
 
         if (peer == null)
-            return ("unknown", false);
+            return (UnknownClient, false);
 
         if (peer.IsIPv4MappedToIPv6)
             peer = peer.MapToIPv4();
@@ -241,8 +244,11 @@ public sealed class StatusWebServer : IDisposable
 
         // The listener has already answered and closed this request: nothing is left to serve,
         // and whatever it asked for must not be carried out behind an error the client was sent.
-        if (clientIp == "unknown")
+        if (clientIp == UnknownClient)
+        {
+            try { response.Abort(); } catch (Exception) { /* already gone */ }
             return;
+        }
 
         try
         {
