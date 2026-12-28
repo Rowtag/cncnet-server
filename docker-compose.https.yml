@@ -62,8 +62,11 @@ services:
       - "0.0.0.0:8054:8054/udp"
       - "0.0.0.0:3478:3478/udp"
 
+    # A fixed address here too: left to Docker, this container would be handed the address
+    # that Caddy is given below.
     networks:
-      - dashboard
+      dashboard:
+        ipv4_address: 192.168.237.3
 
     # Docker keeps container output forever unless told otherwise.
     logging:
