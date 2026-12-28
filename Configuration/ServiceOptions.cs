@@ -183,7 +183,7 @@ public sealed class MasterServerOptions
     /// <summary>
     /// URL of the CnCNet master server.
     /// </summary>
-    public string Url { get; set; } = "http://cncnet.org/master-announce";
+    public string Url { get; set; } = "https://cncnet.org/master-announce";
 
     /// <summary>
     /// Password for master server registration.
@@ -227,6 +227,15 @@ public sealed class SecurityOptions
     /// continuously, not a cap on the number of addresses seen.
     /// </summary>
     public int MaxPingsGlobal { get; set; } = 5000;
+
+    /// <summary>
+    /// Whether packets from private and link-local source addresses (10.0.0.0/8, 172.16.0.0/12,
+    /// 192.168.0.0/16, 169.254.0.0/16) are accepted by the tunnels. Off by default: a server on
+    /// a public address never sees a genuine packet from them. Turn it on for a server that
+    /// serves a LAN, or when the container runtime shows every client under a private gateway
+    /// address.
+    /// </summary>
+    public bool AllowPrivateAddresses { get; set; }
 
     /// <summary>
     /// URLs of external IP blacklists to load (DDoS, bots, scanners).

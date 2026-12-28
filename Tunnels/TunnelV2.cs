@@ -47,9 +47,16 @@ public sealed class TunnelV2 : IDisposable
     // id space. Packets for slots the address already holds are not affected.
     private const int MaxUnknownIdsPerIp = 32;
 
-    // Upper bound for the table behind MaxUnknownIdsPerIp. When it is full, further addresses
-    // are simply not tracked until the next interval: forged sources cannot grow it.
+    // Upper bound for the table behind MaxUnknownIdsPerIp: forged sources cannot grow it.
     private const int MaxTrackedProbeSources = 4096;
+
+    // When that table is full, further addresses are counted in a fixed array instead, by a hash
+    // of the address. Not counting them at all would hand the limit to whoever fills the table
+    // with forged sources first: a sweep from their own address would then go unnoticed. Two
+    // addresses can share a counter, so a flood has to put more than MaxUnknownIdsPerIp packets
+    // into a player's counter to keep that player out - tens of thousands of packets per second
+    // across the array, which is the price of sweeping the id space directly.
+    private const int ProbeOverflowCounters = 1 << 16;
 
     // Windows-specific IO control code
     private const int SioUdpConnReset = unchecked((int)0x9800000C);
@@ -77,6 +84,12 @@ public sealed class TunnelV2 : IDisposable
     private readonly Dictionary<IPAddress, int> _slotsByRequester = new();
     private readonly Dictionary<uint, int> _boundByAddress = new();
     private readonly Dictionary<uint, (short LastId, int Count)> _unknownIdsByAddress = new();
+    private readonly (short LastId, ushort Count)[] _unknownIdsOverflow = new (short, ushort)[ProbeOverflowCounters];
+    private readonly uint _overflowHashSeed = (uint)RandomNumberGenerator.GetInt32(int.MinValue, int.MaxValue);
+    private bool _unknownIdsOverflowUsed;
+
+    // Packets dropped because they came from a private source address, since the last heartbeat.
+    private long _privateSourceDrops;
 
     // Heartbeat timer
     private readonly Timer _heartbeatTimer;
@@ -400,6 +413,11 @@ public sealed class TunnelV2 : IDisposable
             {
                 var clientId = (short)RandomNumberGenerator.GetInt32(short.MinValue, short.MaxValue);
 
+                // 0 means "no receiver" on the wire: a player with that id could send but would
+                // never be sent anything.
+                if (clientId == 0)
+                    continue;
+
                 if (!_mappings.ContainsKey(clientId))
                 {
                     var client = new TunnelClient(_options.Server.ClientTimeout) { Requester = requester };
@@ -514,6 +532,15 @@ public sealed class TunnelV2 : IDisposable
         if (!IsValidRemoteEndPoint(remoteEndPoint))
             return;
 
+        // Private source addresses are refused unless the operator allows them
+        if (!_options.Security.AllowPrivateAddresses &&
+            IpRangeSet.TryGetKey(remoteEndPoint.Address, out var sourceKey) &&
+            PrivateAddress.IsPrivate(sourceKey))
+        {
+            Interlocked.Increment(ref _privateSourceDrops);
+            return;
+        }
+
         // Check DDoS protection - blocked IPs. The V3 tunnel has always done this; the V2 UDP
         // path consulted neither the blacklists nor its own DDoSProtectionEnabled switch.
         if (_options.TunnelV2.DDoSProtectionEnabled &&
@@ -593,8 +620,7 @@ public sealed class TunnelV2 : IDisposable
                 {
                     // An address that has been trying ids that do not exist does not get to
                     // claim a slot in this interval.
-                    if (_unknownIdsByAddress.TryGetValue(address, out var probes) &&
-                        probes.Count > MaxUnknownIdsPerIp)
+                    if (HasSweptUnknownIds(address))
                         return;
 
                     _boundByAddress.TryGetValue(address, out var alreadyBound);
@@ -649,6 +675,36 @@ public sealed class TunnelV2 : IDisposable
         {
             _unknownIdsByAddress[address] = (senderId, 1);
         }
+        else
+        {
+            ref var counter = ref _unknownIdsOverflow[OverflowIndex(address)];
+            if (counter.LastId != senderId && counter.Count <= MaxUnknownIdsPerIp)
+                counter = (senderId, (ushort)(counter.Count + 1));
+
+            _unknownIdsOverflowUsed = true;
+        }
+    }
+
+    /// <summary>
+    /// Whether an address has sent for more unknown sender ids in this interval than a player
+    /// would. Must be called with <see cref="_mappingsLock"/> held.
+    /// </summary>
+    private bool HasSweptUnknownIds(uint address)
+    {
+        if (_unknownIdsByAddress.TryGetValue(address, out var probes))
+            return probes.Count > MaxUnknownIdsPerIp;
+
+        return _unknownIdsOverflowUsed &&
+               _unknownIdsOverflow[OverflowIndex(address)].Count > MaxUnknownIdsPerIp;
+    }
+
+    /// <summary>
+    /// Counter index for an address in the overflow array. Seeded per process, so nobody outside
+    /// can pick addresses that land on the counter of a particular player.
+    /// </summary>
+    private int OverflowIndex(uint address)
+    {
+        return (int)(((address ^ _overflowHashSeed) * 2654435761u) >> 16);
     }
 
     /// <summary>
@@ -737,6 +793,21 @@ public sealed class TunnelV2 : IDisposable
         lock (_mappingsLock)
         {
             _unknownIdsByAddress.Clear();
+
+            if (_unknownIdsOverflowUsed)
+            {
+                Array.Clear(_unknownIdsOverflow);
+                _unknownIdsOverflowUsed = false;
+            }
+        }
+
+        var privateDrops = Interlocked.Exchange(ref _privateSourceDrops, 0);
+        if (privateDrops > 0)
+        {
+            _logger.Warning(
+                "V2 dropped {Count} packets from private source addresses since the last heartbeat. " +
+                "If this server serves a LAN or its container runtime hides the client addresses, set Security.AllowPrivateAddresses",
+                privateDrops);
         }
     }
 

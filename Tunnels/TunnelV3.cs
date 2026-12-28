@@ -95,6 +95,13 @@ public sealed class TunnelV3 : IDisposable
     private long _sessionsEvicted;
     private long _sessionsEvictedReported;
 
+    // New sessions turned away because the server was full and no session could be replaced,
+    // since the last heartbeat. Guarded by _mappingsLock.
+    private long _sessionsRefusedFull;
+
+    // Packets dropped because they came from a private source address, since the last heartbeat.
+    private long _privateSourceDrops;
+
     // Statistics
     private volatile bool _maintenanceMode;
     private long _lastCommandTicks;
@@ -415,6 +422,13 @@ public sealed class TunnelV3 : IDisposable
         if (!IsValidRemoteEndPoint(address, port))
             return;
 
+        // Private source addresses are refused unless the operator allows them
+        if (!_options.Security.AllowPrivateAddresses && PrivateAddress.IsPrivate(address))
+        {
+            Interlocked.Increment(ref _privateSourceDrops);
+            return;
+        }
+
         // Validate packet format against known V3 protocol patterns
         if (!TunnelV3PacketValidation.IsValidPacket(buffer, buffer.Length, senderId, receiverId))
             return;
@@ -561,7 +575,10 @@ public sealed class TunnelV3 : IDisposable
 
                 // Cheap rejection first: a full server with nothing replaceable right now.
                 if (full && DateTime.UtcNow.Ticks < _nextEvictionScanTicks)
+                {
+                    _sessionsRefusedFull++;
                     return;
+                }
 
                 // Check IP limit (DDoS protection)
                 if (ddosEnabled && !_securityManager.TrackConnection(address, IpLimit))
@@ -576,6 +593,7 @@ public sealed class TunnelV3 : IDisposable
                     if (ddosEnabled)
                         _securityManager.ReleaseConnection(address);
 
+                    _sessionsRefusedFull++;
                     return;
                 }
 
@@ -677,10 +695,31 @@ public sealed class TunnelV3 : IDisposable
     private void ReportEvictions()
     {
         long replaced;
+        long refused;
         lock (_mappingsLock)
         {
             replaced = _sessionsEvicted - _sessionsEvictedReported;
             _sessionsEvictedReported = _sessionsEvicted;
+            refused = _sessionsRefusedFull;
+            _sessionsRefusedFull = 0;
+        }
+
+        // A full server that cannot replace anything is silent otherwise: every slot is held by
+        // a session that has relayed, and new players are simply not let in.
+        if (refused > 0)
+        {
+            _logger.Warning(
+                "V3 server full: turned away {Count} new sessions since the last heartbeat, no idle session left to replace",
+                refused);
+        }
+
+        var privateDrops = Interlocked.Exchange(ref _privateSourceDrops, 0);
+        if (privateDrops > 0)
+        {
+            _logger.Warning(
+                "V3 dropped {Count} packets from private source addresses since the last heartbeat. " +
+                "If this server serves a LAN or its container runtime hides the client addresses, set Security.AllowPrivateAddresses",
+                privateDrops);
         }
 
         if (replaced > 0)

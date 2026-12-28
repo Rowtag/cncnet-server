@@ -178,6 +178,56 @@ public class V2SlotTests
     }
 
     [Fact]
+    public async Task A_full_probe_table_does_not_hide_a_sweep_from_one_address()
+    {
+        using var v2 = new V2();
+
+        // More sources than the server tracks individually each send for one id that does not
+        // exist - the way forged source addresses would - so the table of probing addresses is
+        // full before the scanner starts.
+        var filler = Lab.V2Packet(77, 0);
+        for (var i = 0; i < 4200; i++)
+        {
+            Lab.SendOnce(Lab.Address(1, i / 250, 1 + i % 250), v2.Port, filler);
+            if (i % 400 == 0)
+                await Task.Delay(4);
+        }
+
+        await Task.Delay(300);
+
+        var (status, ids) = await v2.RequestSlots(2, Lab.Address(0, 10, 9));
+        Assert.Equal(200, status);
+
+        using (var scanner = Lab.Client(Lab.Address(0, 10, 1)))
+        {
+            var sent = 0;
+            for (var id = short.MinValue; ; id++)
+            {
+                if (id != 0)
+                {
+                    scanner.SendTo(Lab.V2Packet(id, 0), v2.EndPoint);
+                    if (++sent % 400 == 0)
+                        await Task.Delay(4);
+                }
+
+                if (id == short.MaxValue)
+                    break;
+            }
+        }
+
+        await Task.Delay(500);
+
+        using var alice = Lab.Client(Lab.Address(0, 10, 2));
+        using var bob = Lab.Client(Lab.Address(0, 10, 3));
+        alice.SendTo(Lab.V2Packet(ids[0], 0), v2.EndPoint);
+        bob.SendTo(Lab.V2Packet(ids[1], 0), v2.EndPoint);
+        await Task.Delay(200);
+
+        Assert.True(Relays(v2, alice, ids[0], bob, ids[1]), "alice -> bob after a sweep behind a full table");
+        Assert.True(Relays(v2, bob, ids[1], alice, ids[0]), "bob -> alice after a sweep behind a full table");
+    }
+
+    [Fact]
     public async Task A_client_repeating_one_stale_id_is_not_treated_as_a_sweep()
     {
         using var v2 = new V2();
