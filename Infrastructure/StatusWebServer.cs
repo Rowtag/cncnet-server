@@ -17,11 +17,13 @@ namespace CnCNetServer.Infrastructure;
 /// Web-based monitoring dashboard for the CnCNet tunnel server.
 ///
 /// Security measures implemented:
+/// - Without Maintenance.Password the dashboard is read-only: status only, no controls
 /// - Brute-force protection (5 attempts, 15 min lockout per IP)
-/// - Session cookies with HttpOnly flag
+/// - Session cookies with HttpOnly and SameSite=Strict, plus Secure behind an HTTPS proxy
 /// - CSRF tokens on all state-changing POST requests
-/// - POST body size limit on login (4 KB)
+/// - POST body size limit (4 KB) and time limit on login
 /// - All admin actions via POST (not GET) to prevent CSRF via img/link tags
+/// - Forwarded client addresses are accepted from the configured proxies only
 /// - HtmlEncode on all user-visible output
 /// </summary>
 public sealed class StatusWebServer : IDisposable
@@ -48,6 +50,16 @@ public sealed class StatusWebServer : IDisposable
 
     // Max POST body size for login (4 KB)
     private const int MaxLoginBodyBytes = 4096;
+
+    // The whole login form has to arrive within this time. A client that opens the request and
+    // then sends nothing would otherwise keep the handler waiting for as long as it likes.
+    private static readonly TimeSpan LoginBodyTimeout = TimeSpan.FromSeconds(5);
+
+    private const string ControlsDisabledMessage =
+        "Dashboard controls are disabled until Maintenance.Password is set.";
+
+    // Reverse proxies whose X-Forwarded-For and X-Forwarded-Proto headers are believed.
+    private readonly List<IPNetwork> _trustedProxies = [];
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -84,6 +96,14 @@ public sealed class StatusWebServer : IDisposable
         _geoResolver = new GeoResolver(
             Environment.GetEnvironmentVariable("GEO_DB_PATH") ?? "/app/dbip-country-lite.mmdb");
 
+        foreach (var entry in options.WebMonitor.TrustedProxies)
+        {
+            if (TryParseNetwork(entry, out var network))
+                _trustedProxies.Add(network);
+            else
+                _logger.Warning("[WEB] Ignoring WebMonitor.TrustedProxies entry {Entry}: not an address or CIDR range", entry);
+        }
+
         _listener = new HttpListener();
         _listener.IgnoreWriteExceptions = true;
     }
@@ -95,6 +115,8 @@ public sealed class StatusWebServer : IDisposable
         _listener.Prefixes.Add($"http://*:{_options.WebMonitor.Port}/");
         _listener.Start();
         _logger.Information("Web monitor running on port {Port}", _options.WebMonitor.Port);
+        if (_trustedProxies.Count > 0)
+            _logger.Information("[WEB] Forwarded client addresses are accepted from {Proxies}", string.Join(", ", _trustedProxies));
 
         while (!linkedCts.Token.IsCancellationRequested)
         {
@@ -125,12 +147,86 @@ public sealed class StatusWebServer : IDisposable
         response.AddHeader("X-XSS-Protection", "1; mode=block");
     }
 
+    /// <summary>
+    /// Parses one TrustedProxies entry: a single address ("172.20.0.2") or a range in CIDR
+    /// notation ("172.20.0.0/29").
+    /// </summary>
+    private static bool TryParseNetwork(string? entry, out IPNetwork network)
+    {
+        network = default;
+        if (string.IsNullOrWhiteSpace(entry))
+            return false;
+
+        entry = entry.Trim();
+        if (entry.Contains('/'))
+            return IPNetwork.TryParse(entry, out network);
+
+        if (!IPAddress.TryParse(entry, out var address))
+            return false;
+
+        network = new IPNetwork(address, address.GetAddressBytes().Length * 8);
+        return true;
+    }
+
+    /// <summary>
+    /// Works out who sent the request and whether it reached the outside over HTTPS.
+    ///
+    /// Behind a reverse proxy every request arrives from the proxy's address. Taken at face value,
+    /// five wrong passwords from anyone would lock every administrator out, and the log would name
+    /// the proxy for every action. So when the TCP peer is one of the configured proxies, the
+    /// client is the right-most X-Forwarded-For entry - the one that proxy appended itself;
+    /// anything further left was supplied by the client - and "X-Forwarded-Proto: https" marks the
+    /// request as HTTPS. From any other peer both headers are ignored, since anybody can send them.
+    /// </summary>
+    private (string ClientIp, bool IsHttps) ResolveClient(HttpListenerRequest request)
+    {
+        var peer = request.RemoteEndPoint?.Address;
+        if (peer == null)
+            return ("unknown", false);
+
+        if (peer.IsIPv4MappedToIPv6)
+            peer = peer.MapToIPv4();
+
+        var trusted = false;
+        foreach (var network in _trustedProxies)
+        {
+            if (network.Contains(peer))
+            {
+                trusted = true;
+                break;
+            }
+        }
+
+        if (!trusted)
+            return (peer.ToString(), false);
+
+        var isHttps = string.Equals(LastHeaderEntry(request.Headers["X-Forwarded-Proto"]), "https", StringComparison.OrdinalIgnoreCase);
+
+        var forwarded = LastHeaderEntry(request.Headers["X-Forwarded-For"]);
+        if (IPAddress.TryParse(forwarded, out var client))
+        {
+            if (client.IsIPv4MappedToIPv6)
+                client = client.MapToIPv4();
+            return (client.ToString(), isHttps);
+        }
+
+        return (peer.ToString(), isHttps);
+    }
+
+    private static string? LastHeaderEntry(string? header)
+    {
+        if (string.IsNullOrEmpty(header))
+            return null;
+
+        return header[(header.LastIndexOf(',') + 1)..].Trim();
+    }
+
     private async Task ProcessRequestAsync(HttpListenerContext context)
     {
         var response = context.Response;
         var request = context.Request;
         var path = request.Url?.AbsolutePath ?? "/";
-        var clientIp = request.RemoteEndPoint?.Address.ToString() ?? "unknown";
+        var (clientIp, isHttps) = ResolveClient(request);
 
         try
         {
@@ -141,8 +237,11 @@ public sealed class StatusWebServer : IDisposable
             // Public routes (no auth needed)
             if (path.Equals("/login", StringComparison.OrdinalIgnoreCase))
             {
-                if (request.HttpMethod == "POST")
-                    await HandleLoginPostAsync(request, response, clientIp);
+                // Without a password there is nothing to log in to.
+                if (!requiresAuth)
+                    response.Redirect("/");
+                else if (request.HttpMethod == "POST")
+                    await HandleLoginPostAsync(request, response, clientIp, isHttps);
                 else
                     await SendLoginPageAsync(response);
                 return;
@@ -150,7 +249,7 @@ public sealed class StatusWebServer : IDisposable
 
             if (path.Equals("/logout", StringComparison.OrdinalIgnoreCase))
             {
-                HandleLogout(request, response);
+                HandleLogout(request, response, isHttps);
                 return;
             }
 
@@ -178,6 +277,15 @@ public sealed class StatusWebServer : IDisposable
                     return;
                 }
                 response.StatusCode = 405; // Method Not Allowed
+                return;
+            }
+
+            // Without a password nobody can prove to be the operator, so the dashboard only shows
+            // status. The server must still start unattended in that state, which is why this is
+            // a read-only mode and not a refusal to start.
+            if (!requiresAuth)
+            {
+                await SendPlainTextAsync(response, 403, ControlsDisabledMessage);
                 return;
             }
 
@@ -233,9 +341,9 @@ public sealed class StatusWebServer : IDisposable
 
     private bool ValidateCsrf(HttpListenerRequest request)
     {
-        // If no password is set, auth is disabled – no CSRF needed
+        // Without a password there are no sessions, so there is no token that could match.
         if (string.IsNullOrEmpty(_options.Maintenance.Password))
-            return true;
+            return false;
 
         var cookie = request.Cookies["session"];
         if (cookie == null || string.IsNullOrEmpty(cookie.Value))
@@ -260,13 +368,12 @@ public sealed class StatusWebServer : IDisposable
         return _sessions.TryGetValue(cookie.Value, out var session) ? session.CsrfToken : null;
     }
 
-    private async Task HandleLoginPostAsync(HttpListenerRequest request, HttpListenerResponse response, string clientIp)
+    private async Task HandleLoginPostAsync(HttpListenerRequest request, HttpListenerResponse response, string clientIp, bool isHttps)
     {
         // Check body size limit (prevent oversized POST)
         if (request.ContentLength64 > MaxLoginBodyBytes)
         {
-            response.StatusCode = 413;
-            await SendLoginPageAsync(response, "Request too large.");
+            await RejectLoginBodyAsync(response, 413, "Request too large.");
             return;
         }
 
@@ -280,8 +387,13 @@ public sealed class StatusWebServer : IDisposable
             return;
         }
 
-        using var reader = new StreamReader(request.InputStream, request.ContentEncoding);
-        var body = await reader.ReadToEndAsync();
+        var (body, bodyStatus) = await ReadLoginBodyAsync(request);
+        if (body == null)
+        {
+            await RejectLoginBodyAsync(response, bodyStatus, bodyStatus == 413 ? "Request too large." : "Request timed out.");
+            return;
+        }
+
         var formData = HttpUtility.ParseQueryString(body);
         var password = formData["password"];
 
@@ -290,19 +402,15 @@ public sealed class StatusWebServer : IDisposable
                 Encoding.UTF8.GetBytes(password),
                 Encoding.UTF8.GetBytes(_options.Maintenance.Password)))
         {
-            // Generate cryptographically secure session ID and CSRF token
-            var sessionId = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+            // Generate cryptographically secure session ID and CSRF token. The session ID is hex
+            // so that it can go into the Set-Cookie header as it is.
+            var sessionId = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
             var csrfToken = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
             _sessions[sessionId] = new SessionData(DateTime.UtcNow.Add(SessionDuration), csrfToken);
 
             _loginAttempts.TryRemove(clientIp, out _);
 
-            // HttpOnly prevents JS access to session cookie
-            response.SetCookie(new Cookie("session", sessionId)
-            {
-                Path = "/",
-                HttpOnly = true
-            });
+            SetSessionCookie(response, sessionId, isHttps);
 
             _logger.Information("[WEB] Successful login from {IP}", IpAnonymizer.Anonymize(clientIp));
             response.Redirect("/");
@@ -359,18 +467,85 @@ public sealed class StatusWebServer : IDisposable
         }
     }
 
-    private void HandleLogout(HttpListenerRequest request, HttpListenerResponse response)
+    /// <summary>
+    /// Reads the login form, at most <see cref="MaxLoginBodyBytes"/> of it and for at most
+    /// <see cref="LoginBodyTimeout"/>. The Content-Length header is no limit: a chunked request
+    /// carries none and can go on forever, so the bytes are counted as they arrive.
+    /// Returns the body, or null together with the status code to answer with.
+    /// </summary>
+    private static async Task<(string? Body, int StatusCode)> ReadLoginBodyAsync(HttpListenerRequest request)
+    {
+        // One byte more than allowed, to tell "exactly the limit" from "more than the limit".
+        var buffer = new byte[MaxLoginBodyBytes + 1];
+        var total = 0;
+        using var deadline = new CancellationTokenSource(LoginBodyTimeout);
+
+        while (total < buffer.Length)
+        {
+            // The listener's request stream does not observe a cancellation token, so the time
+            // limit is put on the wait. A read that is abandoned here ends when the connection
+            // is closed; its outcome is of no interest then.
+            var pending = request.InputStream.ReadAsync(buffer, total, buffer.Length - total);
+            int read;
+            try
+            {
+                read = await pending.WaitAsync(deadline.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                _ = pending.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                return (null, 408);
+            }
+
+            if (read <= 0)
+                break;
+            total += read;
+        }
+
+        if (total > MaxLoginBodyBytes)
+            return (null, 413);
+
+        return (request.ContentEncoding.GetString(buffer, 0, total), 200);
+    }
+
+    /// <summary>
+    /// Answers a login whose body was refused. The connection is closed afterwards: the rest of
+    /// the body is still on its way, and a kept-alive connection would have to read all of it
+    /// before the next request.
+    /// </summary>
+    private async Task RejectLoginBodyAsync(HttpListenerResponse response, int statusCode, string message)
+    {
+        response.StatusCode = statusCode;
+        response.KeepAlive = false;
+        await SendLoginPageAsync(response, message);
+    }
+
+    /// <summary>
+    /// Writes the session cookie. The header is built by hand because System.Net.Cookie has no
+    /// SameSite property. HttpOnly keeps scripts away from the cookie, SameSite=Strict keeps the
+    /// browser from sending it along with requests that other sites trigger, and Secure - set when
+    /// the request came in over HTTPS - keeps it off plain HTTP connections.
+    /// </summary>
+    private static void SetSessionCookie(HttpListenerResponse response, string value, bool secure, bool expire = false)
+    {
+        var cookie = new StringBuilder("session=").Append(value).Append("; Path=/");
+        if (expire)
+            cookie.Append("; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+        cookie.Append("; HttpOnly; SameSite=Strict");
+        if (secure)
+            cookie.Append("; Secure");
+
+        response.AppendHeader("Set-Cookie", cookie.ToString());
+    }
+
+    private void HandleLogout(HttpListenerRequest request, HttpListenerResponse response, bool isHttps)
     {
         var cookie = request.Cookies["session"];
         if (cookie != null && !string.IsNullOrEmpty(cookie.Value))
             _sessions.TryRemove(cookie.Value, out _);
 
-        response.SetCookie(new Cookie("session", "")
-        {
-            Path = "/",
-            HttpOnly = true,
-            Expires = DateTime.UtcNow.AddDays(-1)
-        });
+        // Same attributes as at login, so the browser replaces that cookie and not another one.
+        SetSessionCookie(response, "", isHttps, expire: true);
         response.Redirect("/login");
     }
 
@@ -564,11 +739,20 @@ public sealed class StatusWebServer : IDisposable
         await response.OutputStream.WriteAsync(buffer);
     }
 
+    private static async Task SendPlainTextAsync(HttpListenerResponse response, int statusCode, string message)
+    {
+        var buffer = Encoding.UTF8.GetBytes(message);
+        response.StatusCode = statusCode;
+        response.ContentType = "text/plain; charset=utf-8";
+        response.ContentLength64 = buffer.Length;
+        await response.OutputStream.WriteAsync(buffer);
+    }
+
     private async Task SendHtmlResponseAsync(HttpListenerRequest request, HttpListenerResponse response, bool requiresAuth)
     {
         var csrfToken = requiresAuth ? GetCsrfToken(request) ?? "" : "";
         var status = BuildStatus();
-        var html = BuildHtmlDashboard(status, csrfToken);
+        var html = BuildHtmlDashboard(status, csrfToken, controlsEnabled: requiresAuth);
         var buffer = Encoding.UTF8.GetBytes(html);
         response.ContentType = "text/html; charset=utf-8";
         response.ContentLength64 = buffer.Length;
@@ -618,7 +802,35 @@ public sealed class StatusWebServer : IDisposable
         };
     }
 
-    private string BuildHtmlDashboard(ServerStatus status, string csrfToken)
+    // The three kinds of control on the dashboard. In read-only mode each one is rendered as the
+    // plain value it would otherwise change, so the page shows the same state without offering
+    // anything to click.
+
+    private static string MaintenanceControl(bool controlsEnabled, string path, bool on)
+    {
+        var text = on ? "ON" : "OFF";
+        return controlsEnabled
+            ? $"<button class=\"maint-btn {(on ? "active" : "inactive")}\" onclick=\"postAction('{path}')\">{text}</button>"
+            : $"<span class=\"stat-value {(on ? "status-maint" : "")}\">{text}</span>";
+    }
+
+    private static string ToggleControl(bool controlsEnabled, string path, bool on)
+    {
+        return controlsEnabled
+            ? $"<label class=\"toggle-switch\"><input type=\"checkbox\" {(on ? "checked" : "")} onchange=\"postAction('{path}')\">\n" +
+              "                        <span class=\"toggle-slider\"></span></label>"
+            : $"<span class=\"stat-value {(on ? "status-ok" : "status-disabled")}\">{(on ? "ON" : "OFF")}</span>";
+    }
+
+    private static string NumberControl(bool controlsEnabled, string path, int value, int min, int max)
+    {
+        return controlsEnabled
+            ? $"<input type=\"number\" class=\"limit-input\" value=\"{value}\" min=\"{min}\" max=\"{max}\"\n" +
+              $"                               onkeydown=\"if(event.key==='Enter')postAction('{path}'+this.value)\">"
+            : $"<span class=\"stat-value\">{value}</span>";
+    }
+
+    private string BuildHtmlDashboard(ServerStatus status, string csrfToken, bool controlsEnabled)
     {
         var sb = new StringBuilder();
 
@@ -696,6 +908,8 @@ public sealed class StatusWebServer : IDisposable
                                  cursor: pointer; font-size: 12px; transition: all 0.3s; }
                     .maint-btn.active { background: #ffaa00; color: #1a1a2e; border-color: #ffaa00; }
                     .maint-btn.inactive { background: #16213e; color: #888; }
+                    .notice { max-width: 1400px; margin: 0 auto 20px; padding: 12px 16px; border-radius: 6px;
+                              border: 1px solid #ffaa00; color: #ffaa00; text-align: center; }
                     .footer { text-align: center; margin-top: 30px; color: #666; font-size: 0.8rem; }
                     .footer .signature { color: #ff6699; margin-top: 5px; }
                 </style>
@@ -703,18 +917,26 @@ public sealed class StatusWebServer : IDisposable
             <body>
             """);
 
-        // CSRF token as a JS constant – used in all fetch() calls
-        var escapedCsrf = HttpUtility.JavaScriptStringEncode(csrfToken);
-        sb.AppendLine($"    <script>const CSRF = '{escapedCsrf}';</script>");
+        if (controlsEnabled)
+        {
+            // CSRF token as a JS constant – used in all fetch() calls
+            var escapedCsrf = HttpUtility.JavaScriptStringEncode(csrfToken);
+            sb.AppendLine($"    <script>const CSRF = '{escapedCsrf}';</script>");
 
-        sb.AppendLine("    <a href=\"/logout\" class=\"logout-btn\">Logout</a>");
+            sb.AppendLine("    <a href=\"/logout\" class=\"logout-btn\">Logout</a>");
+        }
+
         sb.AppendLine($"""
                 <div class="header">
                     <h1>CnCNet Tunnel Server</h1>
                     <div class="info">{HttpUtility.HtmlEncode(status.Server.Name)} | Uptime: {HttpUtility.HtmlEncode(status.Server.Uptime)}</div>
                 </div>
-                <div class="grid">
             """);
+
+        if (!controlsEnabled)
+            sb.AppendLine("    <div class=\"notice\">Read-only: controls are disabled until <code>Maintenance.Password</code> is set.</div>");
+
+        sb.AppendLine("    <div class=\"grid\">");
 
         // Tunnel V3 Card
         if (status.TunnelV3 != null)
@@ -722,7 +944,6 @@ public sealed class StatusWebServer : IDisposable
             var (v3Status, v3Icon, v3Class) = status.TunnelV3.Maintenance
                 ? ("Maintenance", "&#128295;", "status-maint")
                 : status.TunnelV3.Enabled ? ("Online", "&#9989;", "status-ok") : ("Offline", "&#10060;", "status-disabled");
-            var v3MaintClass = status.TunnelV3.Maintenance ? "active" : "inactive";
             var v3Role = status.TunnelV3.Matchmaking ? " &mdash; Matchmaking" : string.Empty;
 
             sb.AppendLine($"""
@@ -735,7 +956,7 @@ public sealed class StatusWebServer : IDisposable
                         <div class="stat"><span class="stat-label">Unique IPs</span>
                             <span class="stat-value">{status.TunnelV3.UniqueIps}</span></div>
                         <div class="stat"><span class="stat-label">Maintenance Mode</span>
-                            <button class="maint-btn {v3MaintClass}" onclick="postAction('/maintenance/v3')">{(status.TunnelV3.Maintenance ? "ON" : "OFF")}</button></div>
+                            {MaintenanceControl(controlsEnabled, "/maintenance/v3", status.TunnelV3.Maintenance)}</div>
                     </div>
                 """);
         }
@@ -746,7 +967,6 @@ public sealed class StatusWebServer : IDisposable
             var (v2Status, v2Icon, v2Class) = status.TunnelV2.Maintenance
                 ? ("Maintenance", "&#128295;", "status-maint")
                 : status.TunnelV2.Enabled ? ("Online", "&#9989;", "status-ok") : ("Offline", "&#10060;", "status-disabled");
-            var v2MaintClass = status.TunnelV2.Maintenance ? "active" : "inactive";
 
             sb.AppendLine($"""
                     <div class="card">
@@ -758,28 +978,21 @@ public sealed class StatusWebServer : IDisposable
                         <div class="stat"><span class="stat-label">Unique IPs</span>
                             <span class="stat-value">{status.TunnelV2.UniqueIps}</span></div>
                         <div class="stat"><span class="stat-label">Maintenance Mode</span>
-                            <button class="maint-btn {v2MaintClass}" onclick="postAction('/maintenance/v2')">{(status.TunnelV2.Maintenance ? "ON" : "OFF")}</button></div>
+                            {MaintenanceControl(controlsEnabled, "/maintenance/v2", status.TunnelV2.Maintenance)}</div>
                     </div>
                 """);
         }
 
         // Security Card
-        var v3ValidationChecked = status.Security.V3PacketValidation ? "checked" : "";
-        var v3DDoSChecked = status.Security.V3DDoSProtection ? "checked" : "";
-        var v2DDoSChecked = status.Security.V2DDoSProtection ? "checked" : "";
-
         sb.AppendLine($"""
                 <div class="card">
                     <h2>&#128737; Security</h2>
                     <div class="toggle-row"><span class="toggle-label">V3 Packet Validation</span>
-                        <label class="toggle-switch"><input type="checkbox" {v3ValidationChecked} onchange="postAction('/toggle/v3validation')">
-                        <span class="toggle-slider"></span></label></div>
+                        {ToggleControl(controlsEnabled, "/toggle/v3validation", status.Security.V3PacketValidation)}</div>
                     <div class="toggle-row"><span class="toggle-label">V3 DDoS Protection</span>
-                        <label class="toggle-switch"><input type="checkbox" {v3DDoSChecked} onchange="postAction('/toggle/v3ddos')">
-                        <span class="toggle-slider"></span></label></div>
+                        {ToggleControl(controlsEnabled, "/toggle/v3ddos", status.Security.V3DDoSProtection)}</div>
                     <div class="toggle-row"><span class="toggle-label">V2 DDoS Protection</span>
-                        <label class="toggle-switch"><input type="checkbox" {v2DDoSChecked} onchange="postAction('/toggle/v2ddos')">
-                        <span class="toggle-slider"></span></label></div>
+                        {ToggleControl(controlsEnabled, "/toggle/v2ddos", status.Security.V2DDoSProtection)}</div>
                     <div class="stat"><span class="stat-label">Tracked IPs</span>
                         <span class="stat-value">{status.Security.TrackedIps}</span></div>
                     <div class="stat"><span class="stat-label">Local Blacklist</span>
@@ -797,17 +1010,13 @@ public sealed class StatusWebServer : IDisposable
                     <div class="stat"><span class="stat-label">Max Clients</span>
                         <span class="stat-value">{_options.Server.MaxClients}</span></div>
                     <div class="stat"><span class="stat-label">IP Limit V3 (max 40)</span>
-                        <input type="number" class="limit-input" value="{_options.TunnelV3.IpLimit}" min="1" max="40"
-                               onkeydown="if(event.key==='Enter')postAction('/setlimit/v3/'+this.value)"></div>
+                        {NumberControl(controlsEnabled, "/setlimit/v3/", _options.TunnelV3.IpLimit, 1, 40)}</div>
                     <div class="stat"><span class="stat-label">V3 Packet Copies (1-3)</span>
-                        <input type="number" class="limit-input" value="{relayPacketCopies}" min="1" max="3"
-                               onkeydown="if(event.key==='Enter')postAction('/setrelaycopies/'+this.value)"></div>
+                        {NumberControl(controlsEnabled, "/setrelaycopies/", relayPacketCopies, 1, 3)}</div>
                     <div class="stat"><span class="stat-label">IP Limit V2 (max 40)</span>
-                        <input type="number" class="limit-input" value="{_options.TunnelV2.IpLimit}" min="1" max="40"
-                               onkeydown="if(event.key==='Enter')postAction('/setlimit/v2/'+this.value)"></div>
+                        {NumberControl(controlsEnabled, "/setlimit/v2/", _options.TunnelV2.IpLimit, 1, 40)}</div>
                     <div class="stat"><span class="stat-label">Blacklist Duration (hours)</span>
-                        <input type="number" class="limit-input" value="{_options.Security.IpBlacklistDurationHours}" min="1" max="168"
-                               onkeydown="if(event.key==='Enter')postAction('/setblacklistduration/'+this.value)"></div>
+                        {NumberControl(controlsEnabled, "/setblacklistduration/", _options.Security.IpBlacklistDurationHours, 1, 168)}</div>
                     <div class="stat"><span class="stat-label">Client Timeout</span>
                         <span class="stat-value">{_options.Server.ClientTimeout}s</span></div>
                     <div class="stat"><span class="stat-label">P2P/STUN</span>
@@ -827,12 +1036,14 @@ public sealed class StatusWebServer : IDisposable
             sb.AppendLine("<div class=\"blocked-list\">");
             foreach (var ip in blockedIps)
             {
-                var encodedIp = HttpUtility.UrlEncode(ip.IpAddress);
+                var unblockButton = controlsEnabled
+                    ? $"<button class=\"unblock-btn\" onclick=\"postAction('/unblock/{HttpUtility.UrlEncode(ip.IpAddress)}')\">Unblock</button>"
+                    : "";
                 sb.AppendLine($"""
                             <div class="blocked-ip">
                                 <span><span class="danger">{HttpUtility.HtmlEncode(ip.IpAddress)}</span>
                                 <span class="stat-label">({ip.RemainingMinutes} min)</span></span>
-                                <button class="unblock-btn" onclick="postAction('/unblock/{encodedIp}')">Unblock</button>
+                                {unblockButton}
                             </div>
                     """);
             }
@@ -866,24 +1077,34 @@ public sealed class StatusWebServer : IDisposable
         }
         sb.AppendLine("    </div></div>");
 
-        // Footer + CSRF-aware JavaScript
-        sb.AppendLine("""
+        // Footer
+        sb.AppendLine($"""
                 </div>
                 <div class="footer">
-                    CnCNet Tunnel Server v4.1 | Auto-refresh every 5 seconds
+                    CnCNet Tunnel Server v{HttpUtility.HtmlEncode(Program.Version)} | Auto-refresh every 5 seconds
                     <div class="signature">made with love by Rowtag</div>
                 </div>
-                <script>
-                    // All state-changing actions are POST with CSRF token header
-                    function postAction(path) {
-                        fetch(path, {
-                            method: 'POST',
-                            headers: { 'X-CSRF-Token': CSRF }
-                        }).then(r => {
-                            if (!r.ok) alert('Action failed: ' + r.status);
-                        }).catch(e => alert('Network error: ' + e));
-                    }
-                </script>
+            """);
+
+        // CSRF-aware JavaScript
+        if (controlsEnabled)
+        {
+            sb.AppendLine("""
+                    <script>
+                        // All state-changing actions are POST with CSRF token header
+                        function postAction(path) {
+                            fetch(path, {
+                                method: 'POST',
+                                headers: { 'X-CSRF-Token': CSRF }
+                            }).then(r => {
+                                if (!r.ok) alert('Action failed: ' + r.status);
+                            }).catch(e => alert('Network error: ' + e));
+                        }
+                    </script>
+                """);
+        }
+
+        sb.AppendLine("""
             </body>
             </html>
             """);

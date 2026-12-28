@@ -147,7 +147,9 @@ public static class Program
         Log.Information("[SECURITY] External blacklists: {Count} sources",
             options.Security.ExternalBlacklistUrls.Length);
         Log.Information("[SECURITY] Web dashboard auth: {Status}",
-            string.IsNullOrEmpty(options.Maintenance.Password) ? "DISABLED (no password set!)" : "ENABLED");
+            string.IsNullOrEmpty(options.Maintenance.Password)
+                ? "NONE - dashboard is read-only until Maintenance.Password is set"
+                : "ENABLED");
     }
 
     private static void PrintStartupComplete(ServiceOptions options)

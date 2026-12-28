@@ -267,6 +267,14 @@ public sealed class WebMonitorOptions
     /// HTTP port for the web monitoring dashboard.
     /// </summary>
     public int Port { get; set; } = 1337;
+
+    /// <summary>
+    /// Reverse proxies in front of the dashboard, as addresses or CIDR ranges
+    /// (e.g. "172.20.0.2" or "172.20.0.0/29"). Only requests coming from one of them have their
+    /// X-Forwarded-For and X-Forwarded-Proto headers taken into account. Leave empty when the
+    /// dashboard is reached directly.
+    /// </summary>
+    public string[] TrustedProxies { get; set; } = [];
 }
 
 /// <summary>

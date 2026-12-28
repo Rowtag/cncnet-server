@@ -14,6 +14,7 @@ A high-performance UDP relay server for Command & Conquer games on CnCNet, suppo
 6. [Configuration Reference](#configuration-reference)
 7. [Country Lookup](#country-lookup-optional)
 8. [Web Dashboard](#web-dashboard)
+9. [Dashboard over HTTPS](#dashboard-over-https-optional)
 
 ---
 
@@ -405,7 +406,8 @@ All settings are read from `appsettings.json` in the working directory.
   },
   "WebMonitor": {
     "Enabled": true,
-    "Port": 1337
+    "Port": 1337,
+    "TrustedProxies": []
   },
   "Logging": {
     "LogDirectory": "logs",
@@ -432,7 +434,8 @@ All settings are read from `appsettings.json` in the working directory.
 | `TunnelV3.Matchmaking.MaxRelayPacketBytes` | Largest packet a matchmaking server will relay |
 | `TunnelV2.IpLimit` | Max connections per IP on V2 (1–40) |
 | `MasterServer.Password` | Password to register on the public master server |
-| `Maintenance.Password` | Password to access the web dashboard |
+| `Maintenance.Password` | Password to log in to the web dashboard. Without it the dashboard is read-only |
+| `WebMonitor.TrustedProxies` | Reverse proxies in front of the dashboard, as addresses or CIDR ranges — see [Dashboard over HTTPS](#dashboard-over-https-optional). Empty unless you run one |
 | `Security.IpBlacklistDurationHours` | How long an auto-banned IP stays blocked |
 
 ### A note on packet duplication
@@ -483,7 +486,10 @@ DB-IP Country Lite is licensed CC-BY 4.0 and requires attribution to
 
 Accessible at `http://<your-server>:1337` (port configurable via `WebMonitor.Port`).
 
-Set `Maintenance.Password` in your config to require a login. Leave empty to disable authentication.
+Set `Maintenance.Password` in your config to require a login. Without a password the dashboard is
+**read-only**: anyone who reaches the port sees the status page and `/json`, but the controls are
+not shown and every request that would change something is answered with `403`. The server still
+starts without a password, so an unattended restart never depends on one.
 
 **Features:**
 
@@ -494,6 +500,40 @@ Set `Maintenance.Password` in your config to require a login. Leave empty to dis
 | Configuration | Adjust IP limits and blacklist duration at runtime |
 | Blocked IPs | View and manually unblock entries from the local blacklist |
 | Log viewer | Last 50 log messages with level highlighting |
+
+---
+
+## Dashboard over HTTPS (optional)
+
+The dashboard itself speaks plain HTTP, so the password and the session cookie cross the network
+unencrypted. `docker-compose.https.yml` puts [Caddy](https://caddyserver.com) in front of it: Caddy
+obtains and renews a Let's Encrypt certificate by itself and forwards to the dashboard, which is
+then no longer published on port 1337. `docker-compose.yml` remains the default — use this file
+*instead* of it only if you want HTTPS.
+
+It needs two things:
+
+- a domain name whose A record points at the server, and
+- TCP ports 80 and 443 reachable from the internet. The certificate is issued and renewed over them.
+
+In the directory of your game tunnel (stop a running one first with `docker compose down`):
+
+```bash
+curl -O https://raw.githubusercontent.com/Rowtag/cncnet-server/master/docker-compose.https.yml
+curl -o .env https://raw.githubusercontent.com/Rowtag/cncnet-server/master/.env.https.example && nano .env && chmod 600 .env
+docker compose -f docker-compose.https.yml up -d
+```
+
+The `.env` carries the domain name and both passwords. After a few seconds the dashboard answers
+at `https://<your-domain>`; the first start takes a little longer while the certificate is issued.
+Every later command needs the same `-f docker-compose.https.yml`.
+
+Behind a proxy every request reaches the server from the proxy's address. `WebMonitor.TrustedProxies`
+tells the server which addresses are proxies, so that it takes the visitor's address from
+`X-Forwarded-For` — otherwise five wrong passwords from anyone would lock out everyone — and marks
+the session cookie `Secure` when the proxy reports HTTPS. The compose file sets it to the network
+Caddy runs in; with your own reverse proxy, set it to that proxy's address. The headers are ignored
+when they come from any other address, so leave the list empty if the dashboard is reached directly.
 
 ---
 

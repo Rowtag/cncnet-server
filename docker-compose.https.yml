@@ -1,0 +1,131 @@
+# The game tunnel with its dashboard behind HTTPS.
+# Use this file INSTEAD of docker-compose.yml, from the same directory. Caddy obtains and renews
+# a Let's Encrypt certificate for DASHBOARD_DOMAIN and forwards to the dashboard, which is no
+# longer published on port 1337 itself.
+#
+# Needs: a domain name whose A record points at this server, and ports 80 and 443 reachable
+# from the internet (the certificate is issued and renewed over them).
+#
+# Copy .env.https.example to .env in this directory, fill it in, chmod 600.
+
+services:
+  cncnet-server:
+    image: ghcr.io/rowtag/cncnet-server:latest
+    container_name: cncnet-server
+    restart: unless-stopped
+
+    # Unprivileged user of the image (APP_UID of the .NET base images). The mounted ./logs must
+    # be writable and appsettings.json readable for it:
+    #   chown 1654:1654 logs && chown root:1654 appsettings.json && chmod 640 appsettings.json
+    user: "1654:1654"
+    read_only: true
+    tmpfs:
+      - /tmp
+      # .NET keeps the lock files of named mutexes below the home directory, and the log file
+      # sink uses one. Without a writable home the server runs but writes no log file.
+      - /home/app:uid=1654,gid=1654,mode=700
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+
+    # Secrets are provided via the environment (the .env file next to this one, which is
+    # NOT committed to git). They override the empty defaults in appsettings.json.
+    # Nested config keys use double underscores: Section__Key
+    environment:
+      - CNCNET_MAINTENANCE__PASSWORD=${CNCNET_MAINTENANCE__PASSWORD:-}
+      - CNCNET_MASTERSERVER__PASSWORD=${CNCNET_MASTERSERVER__PASSWORD:-}
+      # Every dashboard request now arrives from Caddy. Naming the network Caddy sits in lets
+      # the server take the visitor's address from the header Caddy adds; without it, five wrong
+      # passwords from anyone would lock out everyone. Keep in step with the subnet below.
+      - CNCNET_WEBMONITOR__TRUSTEDPROXIES__0=192.168.237.0/29
+
+    volumes:
+      # Mount your appsettings.json with your configuration
+      - ./appsettings.json:/app/appsettings.json:ro
+      # Persistent log files
+      - ./logs:/app/logs
+
+    # Published on IPv4 only. The tunnel protocols are IPv4; on a host with IPv6 Docker would
+    # otherwise also listen on [::] and hand those packets to the server with the address of the
+    # Docker gateway - past the blacklists, and with every IPv6 client sharing one per-IP limit.
+    #
+    # 1337 is deliberately missing: the dashboard is reached through Caddy only.
+    ports:
+      - "0.0.0.0:50001:50001/udp"
+      - "0.0.0.0:50000:50000/udp"
+      - "0.0.0.0:50000:50000/tcp"
+      - "0.0.0.0:8054:8054/udp"
+      - "0.0.0.0:3478:3478/udp"
+
+    networks:
+      - dashboard
+
+    # Docker keeps container output forever unless told otherwise.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:1337/json"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: cncnet-caddy
+    restart: unless-stopped
+    depends_on:
+      - cncnet-server
+
+    # Caddy's built-in reverse proxy: HTTPS for the domain with an automatic certificate, plain
+    # HTTP redirected to it. No Caddyfile needed.
+    command: caddy reverse-proxy --from ${DASHBOARD_DOMAIN:?Set DASHBOARD_DOMAIN in .env to the domain name of the dashboard} --to cncnet-server:1337
+
+    # Binding 80 and 443 is the only privilege it needs.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+
+    volumes:
+      # Certificates and their private keys. Losing this volume means requesting new
+      # certificates, and Let's Encrypt limits how often that can be done.
+      - caddy_data:/data
+      - caddy_config:/config
+
+    # IPv4 only, like the game ports: over a published IPv6 port Docker would hand Caddy every
+    # visitor with the address of the Docker gateway, and they would share one login lockout.
+    ports:
+      - "0.0.0.0:80:80/tcp"
+      - "0.0.0.0:443:443/tcp"
+      - "0.0.0.0:443:443/udp"
+
+    networks:
+      - dashboard
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  # A network of its own with a fixed range, so that the server can be told where Caddy lives.
+  # If the range is taken on your host, change it here and in CNCNET_WEBMONITOR__TRUSTEDPROXIES__0.
+  dashboard:
+    ipam:
+      config:
+        - subnet: 192.168.237.0/29
+
+volumes:
+  caddy_data:
+  caddy_config:

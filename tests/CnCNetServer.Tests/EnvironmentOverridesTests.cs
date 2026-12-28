@@ -43,4 +43,36 @@ public class EnvironmentOverridesTests
         Assert.Equal("true", config["TunnelV3:Matchmaking:Enabled"]);
         Assert.Equal("Env Name", config["Server:Name"]);
     }
+
+    private static ServiceOptions BindOverFile(string json, Hashtable environment)
+    {
+        var options = new ServiceOptions();
+        new ConfigurationBuilder()
+            .AddJsonStream(new MemoryStream(System.Text.Encoding.UTF8.GetBytes(json)))
+            .AddInMemoryCollection(AppConfiguration.EnvironmentOverrides(environment))
+            .Build()
+            .Bind(options);
+        return options;
+    }
+
+    [Fact]
+    public void A_list_takes_one_variable_per_entry_with_the_index_as_the_last_part()
+    {
+        var options = BindOverFile("""{ "WebMonitor": { "Port": 1337, "TrustedProxies": [] } }""", new Hashtable
+        {
+            ["CNCNET_WEBMONITOR__TRUSTEDPROXIES__0"] = "192.168.237.0/29",
+            ["CNCNET_WEBMONITOR__TRUSTEDPROXIES__1"] = "10.0.0.5",
+        });
+
+        Assert.Equal(["192.168.237.0/29", "10.0.0.5"], options.WebMonitor.TrustedProxies);
+        Assert.Equal(1337, options.WebMonitor.Port);
+    }
+
+    [Fact]
+    public void An_empty_list_in_the_file_stays_empty()
+    {
+        var options = BindOverFile("""{ "WebMonitor": { "TrustedProxies": [] } }""", new Hashtable());
+
+        Assert.Empty(options.WebMonitor.TrustedProxies);
+    }
 }
