@@ -180,7 +180,18 @@ public sealed class StatusWebServer : IDisposable
     /// </summary>
     private (string ClientIp, bool IsHttps) ResolveClient(HttpListenerRequest request)
     {
-        var peer = request.RemoteEndPoint?.Address;
+        IPAddress? peer;
+        try
+        {
+            peer = request.RemoteEndPoint?.Address;
+        }
+        catch (NullReferenceException)
+        {
+            // The listener has already answered and closed this request itself (a POST without
+            // a length, for one): there is no connection left to ask for its address.
+            peer = null;
+        }
+
         if (peer == null)
             return ("unknown", false);
 
