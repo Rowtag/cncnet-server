@@ -95,7 +95,7 @@ public sealed class TunnelV3 : IDisposable
     private long _sessionsEvicted;
     private long _sessionsEvictedReported;
 
-    // New sessions turned away because the server was full and no session could be replaced,
+    // Registration packets turned away because the server was full and no session could be replaced,
     // since the last heartbeat. Guarded by _mappingsLock.
     private long _sessionsRefusedFull;
 
@@ -709,7 +709,7 @@ public sealed class TunnelV3 : IDisposable
         if (refused > 0)
         {
             _logger.Warning(
-                "V3 server full: turned away {Count} new sessions since the last heartbeat, no idle session left to replace",
+                "V3 server full: turned away {Count} registration packets since the last heartbeat, no idle session left to replace",
                 refused);
         }
 

@@ -239,6 +239,11 @@ public sealed class StatusWebServer : IDisposable
         var path = request.Url?.AbsolutePath ?? "/";
         var (clientIp, isHttps) = ResolveClient(request);
 
+        // The listener has already answered and closed this request: nothing is left to serve,
+        // and whatever it asked for must not be carried out behind an error the client was sent.
+        if (clientIp == "unknown")
+            return;
+
         try
         {
             SetSecurityHeaders(response);

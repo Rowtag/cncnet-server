@@ -186,7 +186,7 @@ public class V2SlotTests
         // exist - the way forged source addresses would - so the table of probing addresses is
         // full before the scanner starts.
         var filler = Lab.V2Packet(77, 0);
-        for (var i = 0; i < 4200; i++)
+        for (var i = 0; i < 6000; i++)
         {
             Lab.SendOnce(Lab.Address(1, i / 250, 1 + i % 250), v2.Port, filler);
             if (i % 400 == 0)
@@ -194,6 +194,10 @@ public class V2SlotTests
         }
 
         await Task.Delay(300);
+
+        // Without this the test would prove nothing: the scanner has to be an address the table
+        // had no room for.
+        Assert.True(v2.Tunnel.ProbeOverflowInUse, "the table of probing addresses is full");
 
         var (status, ids) = await v2.RequestSlots(2, Lab.Address(0, 10, 9));
         Assert.Equal(200, status);

@@ -686,6 +686,21 @@ public sealed class TunnelV2 : IDisposable
     }
 
     /// <summary>
+    /// Whether the overflow counters have been used in this interval, i.e. the table of probing
+    /// addresses was full at some point.
+    /// </summary>
+    internal bool ProbeOverflowInUse
+    {
+        get
+        {
+            lock (_mappingsLock)
+            {
+                return _unknownIdsOverflowUsed;
+            }
+        }
+    }
+
+    /// <summary>
     /// Whether an address has sent for more unknown sender ids in this interval than a player
     /// would. Must be called with <see cref="_mappingsLock"/> held.
     /// </summary>

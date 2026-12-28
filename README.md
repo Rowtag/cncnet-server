@@ -518,7 +518,9 @@ It needs two things:
 - a domain name whose A record points at the server, and
 - TCP ports 80 and 443 reachable from the internet. The certificate is issued and renewed over them.
 
-In the directory of your game tunnel (stop a running one first with `docker compose down`):
+In the directory of your game tunnel (stop a running one first with `docker compose down`). The
+second command writes a new `.env` — if you already keep one there, move it aside first and copy
+your passwords over:
 
 ```bash
 curl -O https://raw.githubusercontent.com/Rowtag/cncnet-server/master/docker-compose.https.yml
@@ -533,8 +535,9 @@ Every later command needs the same `-f docker-compose.https.yml`.
 Behind a proxy every request reaches the server from the proxy's address. `WebMonitor.TrustedProxies`
 tells the server which addresses are proxies, so that it takes the visitor's address from
 `X-Forwarded-For` — otherwise five wrong passwords from anyone would lock out everyone — and marks
-the session cookie `Secure` when the proxy reports HTTPS. The compose file sets it to the network
-Caddy runs in; with your own reverse proxy, set it to that proxy's address. The headers are ignored
+the session cookie `Secure` when the proxy reports HTTPS. The compose file sets it to Caddy's
+address; with your own reverse proxy, set it to that proxy's address (a range has to be written
+as its network address, e.g. `10.0.0.0/24`). The headers are ignored
 when they come from any other address, so leave the list empty if the dashboard is reached directly.
 
 ---

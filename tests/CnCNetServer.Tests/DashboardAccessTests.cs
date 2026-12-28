@@ -299,6 +299,53 @@ public class DashboardAccessTests
         await stream.WriteAsync("\r\n"u8.ToArray());
     }
 
+    [Theory]
+    [InlineData(4096, 302)]
+    [InlineData(4097, 413)]
+    public async Task A_login_body_with_a_length_is_accepted_up_to_the_limit_and_not_beyond(int bodyBytes, int expectedStatus)
+    {
+        await using var dashboard = new Dashboard(o => o.Maintenance.Password = Password);
+
+        // The right password, padded with a second field to the exact size.
+        var body = "password=" + Password + "&pad=";
+        body += new string('x', bodyBytes - body.Length);
+        using var content = new StringContent(body, Encoding.ASCII, "application/x-www-form-urlencoded");
+        using var response = await dashboard.Client.PostAsync("/login", content);
+
+        Assert.Equal(expectedStatus, (int)response.StatusCode);
+        Assert.Equal(expectedStatus == 302 ? 1 : 0, dashboard.Server.SessionCount);
+    }
+
+    [Fact]
+    public async Task A_post_without_a_length_carries_out_nothing()
+    {
+        await using var dashboard = new Dashboard(o =>
+        {
+            o.Maintenance.Password = Password;
+            o.TunnelV3.IpLimit = 8;
+        });
+
+        using var login = await dashboard.LoginAsync(Password);
+        var session = SessionPair(login);
+        using var page = await dashboard.SendAsync(HttpMethod.Get, "/", ("Cookie", session));
+        var csrf = Regex.Match(await page.Content.ReadAsStringAsync(), "const CSRF = '([^']+)'").Groups[1].Value;
+        Assert.NotEmpty(csrf);
+
+        // The listener answers a POST without a length itself. Even with a valid session and
+        // token, the action must not be carried out behind that answer.
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, dashboard.Options.WebMonitor.Port);
+        var stream = tcp.GetStream();
+        var head = $"POST /setlimit/v3/9 HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {session}\r\nX-CSRF-Token: {csrf}\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(head));
+        var buffer = new byte[64];
+        var read = await stream.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(300);
+
+        Assert.StartsWith("HTTP/1.1 411", Encoding.ASCII.GetString(buffer, 0, read));
+        Assert.Equal(8, dashboard.Options.TunnelV3.IpLimit);
+    }
+
     [Fact]
     public async Task A_chunked_login_body_over_the_limit_is_answered_with_413()
     {

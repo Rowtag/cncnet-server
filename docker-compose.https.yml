@@ -37,10 +37,12 @@ services:
     environment:
       - CNCNET_MAINTENANCE__PASSWORD=${CNCNET_MAINTENANCE__PASSWORD:-}
       - CNCNET_MASTERSERVER__PASSWORD=${CNCNET_MASTERSERVER__PASSWORD:-}
-      # Every dashboard request now arrives from Caddy. Naming the network Caddy sits in lets
-      # the server take the visitor's address from the header Caddy adds; without it, five wrong
-      # passwords from anyone would lock out everyone. Keep in step with the subnet below.
-      - CNCNET_WEBMONITOR__TRUSTEDPROXIES__0=192.168.237.0/29
+      # Every dashboard request now arrives from Caddy. Naming Caddy's address lets the server
+      # take the visitor's address from the header Caddy adds; without it, five wrong passwords
+      # from anyone would lock out everyone. Only Caddy is named, not the whole network: the
+      # host itself reaches this container from the network's gateway address and must not be
+      # believed. Keep in step with Caddy's address below.
+      - CNCNET_WEBMONITOR__TRUSTEDPROXIES__0=192.168.237.2
 
     volumes:
       # Mount your appsettings.json with your configuration
@@ -109,8 +111,10 @@ services:
       - "0.0.0.0:443:443/tcp"
       - "0.0.0.0:443:443/udp"
 
+    # A fixed address, so that the server can be told exactly which peer is the proxy.
     networks:
-      - dashboard
+      dashboard:
+        ipv4_address: 192.168.237.2
 
     logging:
       driver: json-file
@@ -119,8 +123,9 @@ services:
         max-file: "3"
 
 networks:
-  # A network of its own with a fixed range, so that the server can be told where Caddy lives.
-  # If the range is taken on your host, change it here and in CNCNET_WEBMONITOR__TRUSTEDPROXIES__0.
+  # A network of its own with a fixed range, so that Caddy can have a fixed address. If the range
+  # is taken on your host, change it here, Caddy's address above and
+  # CNCNET_WEBMONITOR__TRUSTEDPROXIES__0.
   dashboard:
     ipam:
       config:
