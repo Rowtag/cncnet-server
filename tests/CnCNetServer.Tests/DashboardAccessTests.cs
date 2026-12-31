@@ -97,6 +97,7 @@ public class DashboardAccessTests
         "/setrelaycopies/2",
         "/setblacklistduration/5",
         "/unblock/203.0.113.7",
+        "/setname/Renamed",
     };
 
     [Theory]
@@ -106,7 +107,8 @@ public class DashboardAccessTests
         await using var dashboard = new Dashboard(o => o.Maintenance.Password = "");
         var options = dashboard.Options;
         var before = (options.TunnelV3.IpLimit, options.TunnelV2.IpLimit, options.Security.IpBlacklistDurationHours,
-            options.TunnelV3.DDoSProtectionEnabled, options.TunnelV2.DDoSProtectionEnabled, TunnelV3PacketValidation.Enabled);
+            options.TunnelV3.DDoSProtectionEnabled, options.TunnelV2.DDoSProtectionEnabled, TunnelV3PacketValidation.Enabled,
+            options.Server.Name);
 
         // A made-up token must not help either: there is no session it could belong to.
         using var response = await dashboard.SendAsync(HttpMethod.Post, route, ("X-CSRF-Token", "anything"));
@@ -114,7 +116,91 @@ public class DashboardAccessTests
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
         Assert.Contains("Maintenance.Password", await response.Content.ReadAsStringAsync());
         Assert.Equal(before, (options.TunnelV3.IpLimit, options.TunnelV2.IpLimit, options.Security.IpBlacklistDurationHours,
-            options.TunnelV3.DDoSProtectionEnabled, options.TunnelV2.DDoSProtectionEnabled, TunnelV3PacketValidation.Enabled));
+            options.TunnelV3.DDoSProtectionEnabled, options.TunnelV2.DDoSProtectionEnabled, TunnelV3PacketValidation.Enabled,
+            options.Server.Name));
+    }
+
+    /// <summary>Logs in and returns the session cookie and the CSRF token of the dashboard page.</summary>
+    private static async Task<((string Name, string Value) Cookie, (string Name, string Value) Csrf)> OperatorAsync(Dashboard dashboard)
+    {
+        using var login = await dashboard.LoginAsync(Password);
+        var cookie = ("Cookie", SessionPair(login));
+        using var page = await dashboard.SendAsync(HttpMethod.Get, "/", cookie);
+        var csrf = Regex.Match(await page.Content.ReadAsStringAsync(), "const CSRF = '([^']+)'").Groups[1].Value;
+        Assert.NotEmpty(csrf);
+        return (cookie, ("X-CSRF-Token", csrf));
+    }
+
+    [Fact]
+    public async Task The_operator_renames_the_running_server_and_status_and_page_show_the_new_name()
+    {
+        await using var dashboard = new Dashboard(o =>
+        {
+            o.Maintenance.Password = Password;
+            o.Server.Name = "Old name";
+        });
+        var (cookie, csrf) = await OperatorAsync(dashboard);
+
+        using var withoutToken = await dashboard.SendAsync(HttpMethod.Post, "/setname/Stolen", cookie);
+        Assert.Equal(HttpStatusCode.Forbidden, withoutToken.StatusCode);
+        Assert.Equal("Old name", dashboard.Options.Server.Name);
+
+        const string wanted = "CnCNet Europe (Matchmaking) - Happy New Year / Zürich + 100%";
+        using var renamed = await dashboard.SendAsync(HttpMethod.Post, "/setname/" + Uri.EscapeDataString(wanted), cookie, csrf);
+        Assert.Equal(HttpStatusCode.OK, renamed.StatusCode);
+        Assert.Equal(wanted, dashboard.Options.Server.Name);
+
+        using var json = await dashboard.SendAsync(HttpMethod.Get, "/json", cookie);
+        using var status = System.Text.Json.JsonDocument.Parse(await json.Content.ReadAsStringAsync());
+        Assert.Equal(wanted, status.RootElement.GetProperty("server").GetProperty("name").GetString());
+
+        using var page = await dashboard.SendAsync(HttpMethod.Get, "/", cookie);
+        var html = await page.Content.ReadAsStringAsync();
+        Assert.Contains("renameServer(this.dataset.name)", html);
+        Assert.Contains(System.Web.HttpUtility.HtmlEncode(wanted) + " | Uptime", html);
+    }
+
+    [Theory]
+    [InlineData("/setname/")]
+    [InlineData("/setname/%20%20")]
+    [InlineData("/setname/%3B%0A")]
+    public async Task A_name_with_nothing_left_of_it_is_refused(string route)
+    {
+        await using var dashboard = new Dashboard(o =>
+        {
+            o.Maintenance.Password = Password;
+            o.Server.Name = "Old name";
+        });
+        var (cookie, csrf) = await OperatorAsync(dashboard);
+
+        using var response = await dashboard.SendAsync(HttpMethod.Post, route, cookie, csrf);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("Old name", dashboard.Options.Server.Name);
+    }
+
+    [Fact]
+    public async Task A_new_name_loses_separators_and_control_characters_and_has_a_length_limit()
+    {
+        await using var dashboard = new Dashboard(o =>
+        {
+            o.Maintenance.Password = Password;
+            o.Server.Name = "Old name";
+        });
+        var (cookie, csrf) = await OperatorAsync(dashboard);
+
+        using var cleaned = await dashboard.SendAsync(HttpMethod.Post, "/setname/%20My%3BServer%0D%0A%20", cookie, csrf);
+        Assert.Equal(HttpStatusCode.OK, cleaned.StatusCode);
+        Assert.Equal("MyServer", dashboard.Options.Server.Name);
+
+        var longest = new string('a', ServerOptions.MaxNameLength);
+        using var atLimit = await dashboard.SendAsync(HttpMethod.Post, "/setname/" + longest, cookie, csrf);
+        Assert.Equal(HttpStatusCode.OK, atLimit.StatusCode);
+        Assert.Equal(longest, dashboard.Options.Server.Name);
+
+        using var tooLong = await dashboard.SendAsync(HttpMethod.Post, "/setname/" + longest + "a", cookie, csrf);
+        Assert.Equal(HttpStatusCode.BadRequest, tooLong.StatusCode);
+        Assert.Equal(longest, dashboard.Options.Server.Name);
     }
 
     [Fact]

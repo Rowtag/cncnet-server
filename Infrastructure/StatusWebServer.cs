@@ -331,6 +331,8 @@ public sealed class StatusWebServer : IDisposable
                 HandleSetBlacklistDurationRequest(path, response, clientIp);
             else if (path.StartsWith("/unblock/", StringComparison.OrdinalIgnoreCase))
                 HandleUnblockRequest(path, response, clientIp);
+            else if (path.StartsWith(SetNameRoute, StringComparison.OrdinalIgnoreCase))
+                HandleSetNameRequest(path, response, clientIp);
             else
                 await SendHtmlResponseAsync(request, response, requiresAuth);
         }
@@ -735,6 +737,27 @@ public sealed class StatusWebServer : IDisposable
         response.StatusCode = 200;
     }
 
+    private const string SetNameRoute = "/setname/";
+
+    /// <summary>
+    /// Renames the server while it runs. The tunnels read the name for every announcement, so the
+    /// master server list shows the new one after the next heartbeat. Nothing is written to disk:
+    /// a restart brings back the configured name.
+    /// </summary>
+    private void HandleSetNameRequest(string path, HttpListenerResponse response, string clientIp)
+    {
+        var name = ServerOptions.CleanName(Uri.UnescapeDataString(path[SetNameRoute.Length..]));
+        if (name.Length == 0 || name.Length > ServerOptions.MaxNameLength)
+        {
+            response.StatusCode = 400; return;
+        }
+
+        var previous = _options.Server.Name;
+        _options.Server.Name = name;
+        _logger.Warning("[AUDIT] {AdminIp} changed Server Name: {Old} → {New}", IpAnonymizer.Anonymize(clientIp), previous, name);
+        response.StatusCode = 200;
+    }
+
     private void HandleUnblockRequest(string path, HttpListenerResponse response, string clientIp)
     {
         var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -844,6 +867,13 @@ public sealed class StatusWebServer : IDisposable
             : $"<span class=\"stat-value {(on ? "status-ok" : "status-disabled")}\">{(on ? "ON" : "OFF")}</span>";
     }
 
+    private static string RenameControl(bool controlsEnabled, string name)
+    {
+        return controlsEnabled
+            ? $"<button class=\"maint-btn inactive\" data-name=\"{HttpUtility.HtmlAttributeEncode(name)}\" onclick=\"renameServer(this.dataset.name)\">Rename</button>"
+            : "";
+    }
+
     private static string NumberControl(bool controlsEnabled, string path, int value, int min, int max)
     {
         return controlsEnabled
@@ -951,7 +981,7 @@ public sealed class StatusWebServer : IDisposable
         sb.AppendLine($"""
                 <div class="header">
                     <h1>CnCNet Tunnel Server</h1>
-                    <div class="info">{HttpUtility.HtmlEncode(status.Server.Name)} | Uptime: {HttpUtility.HtmlEncode(status.Server.Uptime)}</div>
+                    <div class="info">{HttpUtility.HtmlEncode(status.Server.Name)} | Uptime: {HttpUtility.HtmlEncode(status.Server.Uptime)} {RenameControl(controlsEnabled, status.Server.Name)}</div>
                 </div>
             """);
 
@@ -1121,6 +1151,13 @@ public sealed class StatusWebServer : IDisposable
                             }).then(r => {
                                 if (!r.ok) alert('Action failed: ' + r.status);
                             }).catch(e => alert('Network error: ' + e));
+                        }
+
+                        // The new name lasts until the next restart; the configuration is not changed
+                        function renameServer(current) {
+                            const name = prompt('Server name (until the next restart)', current);
+                            if (name !== null && name.trim() !== '')
+                                postAction('/setname/' + encodeURIComponent(name.trim()));
                         }
                     </script>
                 """);

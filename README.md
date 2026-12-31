@@ -500,6 +500,7 @@ starts without a password, so an unattended restart never depends on one.
 | Tunnel status | Connected clients, unique IPs, maintenance mode toggle |
 | Security controls | Enable/disable DDoS protection and V3 packet validation |
 | Configuration | Adjust IP limits and blacklist duration at runtime |
+| Server name | Rename the running server; the master server list shows the new name after the next announcement. The change lasts until the next restart, `Server.Name` in the configuration stays as it is |
 | Blocked IPs | View and manually unblock entries from the local blacklist |
 | Log viewer | Last 50 log messages with level highlighting |
 

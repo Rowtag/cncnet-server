@@ -32,9 +32,8 @@ public static class Program
         config.Bind(options);
 
         // Validate and sanitize options
-        options.Server.Name = string.IsNullOrWhiteSpace(options.Server.Name)
-            ? "Unnamed server"
-            : options.Server.Name.Replace(";", "");
+        var configuredName = ServerOptions.CleanName(options.Server.Name);
+        options.Server.Name = configuredName.Length == 0 ? "Unnamed server" : configuredName;
         options.Server.MaxClients = options.Server.MaxClients < 2 ? 200 : options.Server.MaxClients;
         options.Server.ClientTimeout = options.Server.ClientTimeout < 10 ? 60 : options.Server.ClientTimeout;
         options.TunnelV3.Port = options.TunnelV3.Port <= 1024 ? 50001 : options.TunnelV3.Port;

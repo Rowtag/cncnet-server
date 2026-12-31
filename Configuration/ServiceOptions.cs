@@ -28,6 +28,29 @@ public sealed class ServerOptions
     public string Name { get; set; } = "Unnamed server";
 
     /// <summary>
+    /// Longest name the dashboard accepts when the server is renamed while it runs.
+    /// </summary>
+    public const int MaxNameLength = 100;
+
+    /// <summary>
+    /// A server name as it is announced: without ';', without control characters and without
+    /// surrounding blanks. Empty when nothing is left of it.
+    /// </summary>
+    public static string CleanName(string? name)
+    {
+        if (string.IsNullOrEmpty(name))
+            return string.Empty;
+
+        var cleaned = new System.Text.StringBuilder(name.Length);
+        foreach (var c in name)
+        {
+            if (c != ';' && !char.IsControl(c))
+                cleaned.Append(c);
+        }
+        return cleaned.ToString().Trim();
+    }
+
+    /// <summary>
     /// Maximum number of concurrent clients allowed on this tunnel server.
     /// </summary>
     public int MaxClients { get; set; } = 200;
